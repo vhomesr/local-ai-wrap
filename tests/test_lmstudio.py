@@ -8,6 +8,7 @@ CLI when it is present and skip when it is not, because the flag contract and
 the absence of a settings command are the vendor's to change, not ours.
 """
 import http.client
+import io
 import json
 import re
 import struct
@@ -125,6 +126,10 @@ class FakeClient:
 
     def ls(self):
         self.calls.append("ls")
+        return self.store
+
+    def api_models(self):
+        self.calls.append("api models")
         return self.store
 
     def ps(self):
@@ -375,7 +380,8 @@ def test_load_flags_are_normalised_at_config_time(tmp_path):
 def test_runtime_value_vocabulary_is_enforced(tmp_path):
     home = make_home(tmp_path)
     for key, value in (("supervisor", "gui"), ("jit", "maybe"),
-                       ("cuda_family", "14"), ("engine_drift", "yolo")):
+                       ("cuda_family", "14"), ("engine_drift", "yolo"),
+                       ("catalog_source", "memory")):
         try:
             load_config(write_config(
                 tmp_path,
@@ -386,6 +392,12 @@ def test_runtime_value_vocabulary_is_enforced(tmp_path):
             assert False, f"expected ConfigError for {key}={value}"
         except ConfigError as e:
             assert key in str(e)
+
+
+def test_catalog_source_is_configurable_and_defaults_to_auto():
+    assert lmstudio.runtime_from_config({}).catalog_source == "auto"
+    assert lmstudio.runtime_from_config({"catalog_source": "api"}).catalog_source == "api"
+    assert lmstudio.runtime_from_config({"catalog_source": "cli"}).catalog_source == "cli"
 
 
 def test_shipped_example_still_validates_clean():
@@ -521,6 +533,63 @@ def test_observe_collects_probe_failures_without_raising(tmp_path):
     assert obs.probed is False and obs.errors
     assert "lms binary not found" in obs.errors[0]
     assert obs.engines["installed_count"] == 1        # disk is still readable
+
+
+def test_api_catalog_records_are_normalized_for_the_shared_policy(monkeypatch):
+    payload = {"models": [{
+        "type": "llm", "key": "model-x", "display_name": "Model X",
+        "architecture": "qwen3", "size_bytes": 1234,
+        "params_string": "4B", "max_context_length": 8192,
+        "quantization": {"name": "Q4_K_M", "bits_per_weight": 4},
+        "capabilities": {"vision": True, "trained_for_tool_use": True},
+    }]}
+    response = io.BytesIO(json.dumps(payload).encode())
+    monkeypatch.setattr(lmstudio.urllib.request, "urlopen",
+                        lambda request, timeout: response)
+    rows = LmsClient(LmsRuntime()).api_models()
+    assert rows[0]["modelKey"] == "model-x"
+    assert rows[0]["displayName"] == "Model X"
+    assert rows[0]["sizeBytes"] == 1234 and rows[0]["maxContextLength"] == 8192
+    assert rows[0]["quantization"] == {"name": "Q4_K_M", "bits": 4}
+    assert rows[0]["vision"] is True and rows[0]["trainedForToolUse"] is True
+
+
+def test_catalog_source_auto_prefers_api_without_spawning_lms_ls():
+    record = ls_record()
+    client = FakeClient(store=[record])
+    obs = observe(LmsRuntime(catalog_source="auto"), client)
+    assert obs.catalog_source == "api"
+    assert obs.store == [record]
+    assert "api models" in client.calls and "ls" not in client.calls
+
+
+def test_catalog_source_cli_forces_cli_even_when_rest_server_is_up():
+    client = FakeClient(store=[ls_record()])
+    obs = observe(LmsRuntime(catalog_source="cli"), client)
+    assert obs.catalog_source == "cli"
+    assert "ls" in client.calls and "api models" not in client.calls
+
+
+def test_catalog_source_auto_falls_back_to_cli_when_api_fails():
+    client = FakeClient(store=[ls_record()])
+
+    def unavailable():
+        client.calls.append("api models")
+        raise LmsError("catalog test failure")
+
+    client.api_models = unavailable
+    obs = observe(LmsRuntime(catalog_source="auto"), client)
+    assert obs.catalog_source == "cli"
+    assert obs.store == client.store
+    assert "catalog test failure" in obs.errors[0]
+
+
+def test_catalog_source_api_does_not_fall_back_or_wake_server_when_stopped():
+    client = FakeClient(store=[ls_record()], server=SERVER_DOWN)
+    obs = observe(LmsRuntime(catalog_source="api"), client)
+    assert obs.catalog_source is None and obs.store == []
+    assert any("REST server is stopped" in e for e in obs.errors)
+    assert "api models" not in client.calls and "ls" not in client.calls
 
 
 # --- engine policy (pure) ---------------------------------------------------

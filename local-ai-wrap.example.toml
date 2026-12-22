@@ -52,6 +52,7 @@ models = ["strata-qwen4"]
 # require_is_daemon = false      # true => refuse a supervisor hosted by the GUI
 # server_port       = 1234
 # server_ownership  = "auto"     # "never" = the operator starts the REST server
+# catalog_source    = "auto"     # auto | api (/api/v1/models) | cli (lms ls --json)
 # jit               = "require_off"  # a client request must not be able to load
 # engine            = "latest-cuda"  # or "llama.cpp-win-x86_64-nvidia-cuda13-avx2"
 # cuda_family       = "auto"     # auto | cpu | vulkan | 11 | 12 | 13

@@ -46,6 +46,8 @@ def _validate(cfg, offline: bool) -> tuple[list[str], list[str]]:
               f"{' ' + str(obs.supervisor.get('version')) if obs.supervisor.get('version') else ''}, "
               f"engine={engine.get('name')}@{engine.get('version')}"
               f"{' (drift)' if obs.engines.get('drift') else ''} loads on {loads_on}, "
+              f"catalog={obs.catalog_source or 'unavailable'} "
+              f"(policy={rt.catalog_source}), "
               f"server={'up' if obs.server.get('running') else 'down'} on "
               f"{obs.server.get('port', rt.server_port)}"
               f" [server_ownership={rt.server_ownership}], "

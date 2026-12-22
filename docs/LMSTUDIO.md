@@ -15,6 +15,7 @@ inside a daemon the wrapper must never kill. So ownership is split:
 | Concern | Owner | Mechanism |
 | --- | --- | --- |
 | The daemon (supervisor) | LM Studio | desktop app or `llmster`; wrapper observes only |
+| Model catalog | LM Studio | `/api/v1/models` when selected; configurable CLI fallback |
 | Engine packs (install/update/delete) | LM Studio | its own provisioning; wrapper never writes packs |
 | Engine *selection* | LM Studio | read from `lms runtime ls`; the wrapper refuses or reloads, never selects |
 | Which model is resident | **wrapper** | `lms load` / `lms unload` |
@@ -118,6 +119,7 @@ supervisor          = "auto"        # auto | external | llmster
 require_is_daemon   = false         # true => refuse a GUI-hosted supervisor
 server_port         = 1234
 server_ownership    = "auto"        # auto | never: does the wrapper start the REST server?
+catalog_source      = "auto"        # auto | api | cli: source for /wrap/models catalog
 jit                 = "require_off" # require_off | allow
 engine              = "latest-cuda" # or exact "llama.cpp-win-x86_64-nvidia-cuda13-avx2@2.89.0"
 cuda_family         = "auto"        # auto | 13 | 12 | 11 | cpu | vulkan
@@ -152,6 +154,21 @@ speculative    = "off"               # not yet: off | mtp | simple (+ draft mode
 server and fails with a named reason instead of starting it. It is the right
 setting whenever the desktop app or a colleague's session may be using the same
 server, since what the wrapper did not start it will not stop either.
+
+`catalog_source` chooses the catalog source without changing who owns residency
+or engine selection:
+
+| Value | Catalog used by `/wrap/models` | If unavailable |
+| --- | --- | --- |
+| `api` | LM Studio `GET /api/v1/models` | catalog unavailable; no CLI fallback |
+| `cli` | `lms ls --json` | catalog unavailable |
+| `auto` (default) | API when the REST server is already running; otherwise CLI | API failure falls back to CLI and is reported |
+
+Discovery never starts the REST server just to list models. With `auto`, a
+stopped server therefore means CLI discovery; once it is up, the API list is
+authoritative. The readout includes `catalog_source` so callers can tell which
+source supplied it. `GET /v1/models` is a separate OpenAI-compatible view of
+loaded models and is not the catalog.
 
 `allow_foreign_resident` is per-backend on purpose: the refusal it overrides is
 about one card's memory, and the model already loaded may be someone else's
@@ -301,9 +318,13 @@ without being asked.
 
 ## Discovery and fail-closed validation
 
-`lms ls --json` supplies `modelKey, publisher, path, sizeBytes, architecture,
-quantization, vision, trainedForToolUse, maxContextLength, variants,
-selectedVariant`. `check-config` refuses, naming each problem:
+The catalog comes from `/api/v1/models` when `catalog_source = "api"` or when
+`"auto"` finds the REST server already running; otherwise it comes from
+`lms ls --json`. The API provides the vendor's catalog `key`, `type`,
+`architecture`, `capabilities`, size, context, quantization, variants and loaded
+instances. The CLI fallback provides `modelKey`, `path` and the corresponding
+metadata. Both are normalized to the same internal record before policy checks.
+`check-config` refuses, naming each problem:
 
 - a model claimed by two backends -- that is the double-start bug in config form;
 - a `modelKey` LM Studio does not know (typo, or deleted from disk), with the
@@ -457,7 +478,8 @@ Keys it reads, and refuses anything else with "not implemented by this build"
 promise behaviour that does not exist):
 
 - `[runtime.lmstudio]`: `bin`, `home`, `supervisor`, `require_is_daemon`,
-  `server_port`, `jit`, `engine`, `cuda_family`, `engine_drift`, `timeout_s`,
+  `server_port`, `server_ownership`, `catalog_source`, `jit`, `engine`,
+  `cuda_family`, `engine_drift`, `timeout_s`,
   `loadable_archs`, `excluded_archs`, `model_roots`, and
   `[runtime.lmstudio.load] context_length`.
 - `[[backends]]` with `kind = "lmstudio"`: `models`, `default`, `health_path`,
@@ -585,11 +607,10 @@ No killing of processes the wrapper did not spawn. No GUI automation. No TLS.
 
 - Does `resident = "auto"` need a per-backend pin (`resident = "<key>"`) warm at
   startup, or is cold-start-on-first-request always acceptable given load times?
-- Should the wrapper expose LM Studio's `/v1/models` verbatim when JIT is off
-  (loaded-only), or synthesise the list from its own model table? Measured on
-  this build: `/v1/models` and `/api/v0/models` both answer
-  `{"data": [], "object": "list"}` with nothing loaded, and there is no `/api/v0`
-  index or `/api/v0/settings` -- so a passthrough reports an empty catalogue for a
-  store of 14 models, which is the failure mode `/wrap/models` exists to remove.
+- Should the wrapper's OpenAI-compatible `/v1/models` expose only loaded models
+  (LM Studio's current answer) or synthesize the configured chat routes? This is
+  separate from the vendor catalog: `/api/v1/models` lists the full store and is
+  now the configurable `/wrap/models` catalog source; it includes embeddings and
+  projector artifacts that must not be advertised as chat models.
 - `group` admission today is VRAM-count based; should it later consume
   `lms runtime survey --json` for device-level truth on multi-GPU boxes?

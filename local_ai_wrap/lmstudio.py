@@ -22,6 +22,8 @@ import re
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,6 +36,7 @@ if TYPE_CHECKING:  # annotations only: keeps this module free of an import cycle
 SUPERVISORS = {"auto", "external", "llmster"}
 JIT_POLICIES = {"require_off", "allow"}
 ENGINE_DRIFT_MODES = {"reload", "refuse", "ignore"}
+CATALOG_SOURCES = {"auto", "api", "cli"}
 CUDA_FAMILIES = {"auto", "cpu", "vulkan", "11", "12", "13"}
 RESIDENT_AUTO = "auto"
 PACK_PREFIX = "llama.cpp-"
@@ -106,6 +109,7 @@ class LmsRuntime:
     require_is_daemon: bool = False
     server_port: int = 1234
     server_ownership: str = "auto"        # auto | never (phase 2: who starts the REST server)
+    catalog_source: str = "auto"          # auto | api | cli; api = /api/v1/models
     jit: str = "require_off"            # require_off | allow
     engine: str = "latest-cuda"         # or "llama.cpp-...-avx2", or "...@2.89.0"
     cuda_family: str = "auto"           # auto | cpu | vulkan | 11 | 12 | 13
@@ -200,6 +204,8 @@ def runtime_from_config(table: Any) -> LmsRuntime:
         server_port=int(table.get("server_port", 1234)),
         server_ownership=_one_of(table.get("server_ownership", "auto"),
                                  SERVER_OWNERSHIPS, "server_ownership", "runtime"),
+        catalog_source=_one_of(table.get("catalog_source", "auto"),
+                               CATALOG_SOURCES, "catalog_source", "runtime"),
         jit=_one_of(table.get("jit", "require_off"), JIT_POLICIES, "jit", "runtime"),
         engine=str(table.get("engine", "latest-cuda")).strip(),
         cuda_family=_one_of(table.get("cuda_family", "auto"), CUDA_FAMILIES,
@@ -215,7 +221,7 @@ def runtime_from_config(table: Any) -> LmsRuntime:
 
 
 _RUNTIME_KEYS = {"bin", "home", "supervisor", "require_is_daemon", "server_port",
-                 "server_ownership",
+                 "server_ownership", "catalog_source",
                  "jit", "engine", "cuda_family", "engine_drift", "timeout_s",
                  "loadable_archs", "excluded_archs", "model_roots", "load"}
 
@@ -321,6 +327,45 @@ class LmsClient:
 
     def ls(self) -> list[dict]:
         return [m for m in self._run(("ls",)) if isinstance(m, dict)]
+
+    def api_models(self) -> list[dict]:
+        """Read LM Studio's catalog endpoint and normalize its v1 model records.
+
+        This is deliberately GET-only, only called after `lms server status`
+        reports the configured server up. Discovery never starts the REST server
+        just to populate a catalog.
+        """
+        url = f"http://127.0.0.1:{self.rt.server_port}/api/v1/models"
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=self.rt.timeout_s) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (OSError, ValueError, urllib.error.URLError) as e:
+            raise LmsError(f"LM Studio catalog GET /api/v1/models failed: {e}") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+            raise LmsError("LM Studio GET /api/v1/models did not return a models array")
+        out = []
+        for raw in payload["models"]:
+            if not isinstance(raw, dict) or not raw.get("key"):
+                continue
+            caps = raw.get("capabilities")
+            caps = caps if isinstance(caps, dict) else {}
+            quant = raw.get("quantization")
+            if isinstance(quant, dict):
+                quant = {"name": quant.get("name"),
+                         "bits": quant.get("bits_per_weight")}
+            out.append({
+                **raw,
+                "modelKey": raw["key"],
+                "displayName": raw.get("display_name"),
+                "sizeBytes": raw.get("size_bytes"),
+                "paramsString": raw.get("params_string"),
+                "maxContextLength": raw.get("max_context_length"),
+                "quantization": quant,
+                "vision": caps.get("vision"),
+                "trainedForToolUse": caps.get("trained_for_tool_use"),
+            })
+        return out
 
     def ps(self) -> list[dict]:
         return [m for m in self._run(("ps",)) if isinstance(m, dict)]
@@ -909,6 +954,7 @@ class Observation:
     supervisor: dict = field(default_factory=dict)
     server: dict = field(default_factory=dict)
     store: list[dict] = field(default_factory=list)
+    catalog_source: str | None = None
     loaded: list[dict] = field(default_factory=list)
     engines: dict = field(default_factory=dict)
     engine_rows: list = field(default_factory=list)
@@ -963,7 +1009,7 @@ def observe(rt: LmsRuntime, client: LmsClient) -> Observation:
         return with_engines()
     if not obs.running:
         return with_engines()            # do not wake the daemon for ls/ps/server
-    for label, probe in (("ls", client.ls), ("ps", client.ps),
+    for label, probe in (("ps", client.ps),
                          ("server status", client.server_status),
                          ("runtime ls", client.runtime_ls)):
         try:
@@ -971,14 +1017,41 @@ def observe(rt: LmsRuntime, client: LmsClient) -> Observation:
         except LmsError as e:
             obs.errors.append(str(e))
             continue
-        if label == "ls":
-            obs.store = result
-        elif label == "ps":
+        if label == "ps":
             obs.loaded = result
         elif label == "runtime ls":
             obs.runtime_ls_rows = result
         else:
             obs.server = result
+
+    # The vendor API is the catalog authority when selected and available.
+    # `auto` prefers it without waking the REST server; while the server is down
+    # it falls back to the CLI catalog, which is readable without starting it.
+    source = rt.catalog_source
+    use_api = source == "api" or (source == "auto" and
+                                  bool(obs.server.get("running")))
+    if use_api and obs.server.get("running"):
+        try:
+            obs.store = client.api_models()
+            obs.catalog_source = "api"
+        except LmsError as e:
+            obs.errors.append(str(e))
+            if source == "api":
+                obs.probed = True
+                return with_engines(next((r for r in obs.runtime_ls_rows
+                                          if r["selected"]), None))
+    elif source == "api":
+        obs.errors.append(
+            "catalog_source = 'api' but LM Studio's REST server is stopped")
+        obs.probed = True
+        return with_engines(next((r for r in obs.runtime_ls_rows
+                                  if r["selected"]), None))
+    if obs.catalog_source is None:
+        try:
+            obs.store = client.ls()
+            obs.catalog_source = "cli"
+        except LmsError as e:
+            obs.errors.append(str(e))
     obs.probed = True
     return with_engines(next((r for r in obs.runtime_ls_rows if r["selected"]),
                              None))
@@ -1058,7 +1131,8 @@ def models_view(cfg: Config, obs: Observation | None) -> dict:
                              "routeable": ref is None,
                              "reason": (ref or {}).get("kind"),
                              "why": (ref or {}).get("why")})
-    out: dict[str, Any] = {"models": models, "unrouted": unrouted}
+    out: dict[str, Any] = {"models": models, "unrouted": unrouted,
+                           "catalog_source": obs.catalog_source if obs else None}
     if cfg.lmstudio is None:
         out["lmstudio"] = {"configured": False}
     elif obs is None:
@@ -1085,7 +1159,8 @@ def runtime_view(cfg: Config, obs: Observation | None,
         "configured": True,
         "bin": rt.bin,
         "home": rt.home,
-        "policy": {"supervisor": rt.supervisor,
+         "policy": {"supervisor": rt.supervisor,
+                    "catalog_source": rt.catalog_source,
                    "require_is_daemon": rt.require_is_daemon,
                    "jit": rt.jit, "engine": rt.engine,
                    "cuda_family": rt.cuda_family, "engine_drift": rt.engine_drift,
