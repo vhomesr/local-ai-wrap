@@ -51,13 +51,16 @@ models = ["strata-qwen4"]
 # require_is_daemon = false      # true => refuse a supervisor hosted by the GUI
 # server_port       = 1234
 # jit               = "require_off"  # a client request must not be able to load
-# engine            = "latest-cuda"  # or "llama.cpp-win-x86_64-nvidia-cuda12-avx2"
+# engine            = "latest-cuda"  # or "llama.cpp-win-x86_64-nvidia-cuda13-avx2"
 # cuda_family       = "auto"     # auto | cpu | vulkan | 11 | 12 | 13
 # engine_drift      = "reload"   # reload | refuse | ignore (acted on in phase 3)
 # # Architectures no installed llama.cpp pack implements. Models that have them
 # # are refused here at check-config instead of failing at load time, because an
-# # unimplemented architecture fails -- it does not degrade.
-# excluded_archs = ["strata-ple", "qwen4exp", "dflash"]
+# # unimplemented architecture fails -- it does not degrade. The wrapper also
+# # scans the packs' binaries for architectures nobody implements, so this list
+# # only needs the verdicts the scan cannot see; naming an architecture the
+# # installed packs do support denies models that would have worked.
+# excluded_archs = ["strata-ple"]
 # model_roots = ["C:/Software/LMStudio/models"]   # extra places to find .gguf
 #
 # [runtime.lmstudio.load]

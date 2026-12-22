@@ -336,7 +336,11 @@ def test_shipped_example_lmstudio_block_is_loadable(tmp_path):
                                       toml_path(make_home(tmp_path)))
     cfg = load_config(write_config(tmp_path, uncommented, name="uncommented.toml"))
     assert cfg.lmstudio is not None
-    assert cfg.lmstudio.excluded_archs == ["strata-ple", "qwen4exp", "dflash"]
+    # Only an architecture that no installed pack implements belongs here.
+    # Measured over 25 packs: strata-ple in none, while qwen4exp, dflash and
+    # muse-glimmer appear in the packs at 2.65.0+ -- excluding those three
+    # would deny models LM Studio's own engine runs fine.
+    assert cfg.lmstudio.excluded_archs == ["strata-ple"]
     assert cfg.lmstudio.load.context_length == 8192
     b = cfg.backend_named("lmstudio")
     assert b.kind == "lmstudio" and b.health_path == "/api/v0/models"

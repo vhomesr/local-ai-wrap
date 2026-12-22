@@ -16,12 +16,18 @@ heavy inference services run only while in demand.
   `idle_timeout_s` with zero in-flight requests. Stop = Windows service
   stop (`sc.exe stop`) or process terminate for command backends.
   `idle_timeout_s = 0` means never auto-stop.
+  An `lmstudio` backend is never reaped: there is no process to stop, and
+  putting a model to sleep is the driver's job (`--ttl` at load, phase 2),
+  not the reaper's.
 - **Backends are config, not code.** Each `[[backends]]` entry: name,
   `base_url`, health path, and either `service_name` (Windows service,
   controlled via `sc.exe`) or `command` (argv list, spawned/terminated).
   `models` lists model names routed to it; `default = true` catches
   unknown/absent model fields. Route prefix `/b/<name>/...` forces a
   backend regardless of model.
+  A third kind, `kind = "lmstudio"`, owns no process at all: its lifecycle
+  belongs to LM Studio, so the wrapper never starts, stops or reaps it
+  ([LMSTUDIO.md](LMSTUDIO.md)).
 - **Passthrough is transparent.** Method, path, query, headers (minus
   hop-by-hop), body forwarded as-is; status/headers/body streamed back.
   The wrapper never rewrites inference payloads. It only *reads* the
@@ -34,7 +40,9 @@ heavy inference services run only while in demand.
   Win32 `GlobalMemoryStatusEx`, VRAM via `nvidia-smi` when present).
   Fields that a backend does not report are null, never invented.
 - **Management API under `/wrap/`.** `GET /wrap/state`,
-  `GET /wrap/health`, `POST /wrap/services/<name>/start|stop|restart`.
+  `GET /wrap/health`, `GET /wrap/models` (every model, whichever backend
+  owns it), `GET /wrap/runtime` (what the runtime reports about itself),
+  `POST /wrap/services/<name>/start|stop|restart`.
   Authentication is a global switch (`admin_auth`, default false) kept
   separate from the secret (`admin_token`). Rationale: this fronts LAN
   services that are themselves unauthenticated, so a shared bearer token

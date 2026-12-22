@@ -65,7 +65,7 @@ supervisor          = "auto"        # auto | external | llmster
 require_is_daemon   = false         # true => refuse a GUI-hosted supervisor
 server_port         = 1234
 jit                 = "require_off" # require_off | allow
-engine              = "latest-cuda" # or exact "llama.cpp-win-x86_64-nvidia-cuda12-avx2@2.89.0"
+engine              = "latest-cuda" # or exact "llama.cpp-win-x86_64-nvidia-cuda13-avx2@2.89.0"
 cuda_family         = "auto"        # auto | 13 | 12 | 11 | cpu | vulkan
 engine_drift        = "reload"      # reload | refuse | ignore
 vram_budget_mib     = 7680
@@ -204,7 +204,10 @@ selectedVariant`. `check-config` refuses, naming each problem:
   same verdict in the operator's words, `loadable_archs` is the whitelist that
   overrides the scan (a fork's engine may know an architecture the stock
   strings do not show). The stdlib GGUF header parser also cross-checks the
-  index against the file on disk and warns when they disagree.
+  index against the file on disk and warns when they disagree. `excluded_archs`
+  therefore starts at the measured verdict (`["strata-ple"]` on this box), not
+  at a list of exotic-sounding names: excluding an architecture the installed
+  packs do support denies working models for no reason.
 
 The same rules answer a request: the proxy refuses an unroutable model with
 503 and the reason, using the cached observation only (fresh within
@@ -216,6 +219,84 @@ is the honest answer.
 resident?, state, arch, ctx, size, ttl, lastUsedTime, engine. `GET
 /wrap/runtime` reports supervisor mode (`isDaemon`), version, selected engine
 pack, and policy drift. Auth is the existing `admin_auth` switch; no new secret.
+
+## The model store, measured
+
+Read-only inputs, and what each one is actually good for (all of this read
+from a live install, nothing written). Only the first row and
+`http-server-config.json`, `backend-preferences-v2.json`, `cli-pref.json` and
+`llmster-install-location.json` are read by this build; the rest were read by
+hand to answer "what is actually on this machine", and are phase 2's source
+for last-used and for conflicts:
+
+| source | holds | good for | not good for |
+| --- | --- | --- | --- |
+| `lms ls --json` | `modelKey, publisher, path, sizeBytes, architecture, quantization, vision, trainedForToolUse, maxContextLength, variants, selectedVariant, displayName, format, type, deviceIdentifier, paramsString` | the routing table: what LM Studio will serve and under which key | time -- there is **no timestamp field** |
+| `.internal/model-index-cache.json` | `models[]` with `containingDirAbsolutePath/Mtime`, `metadata.gguf.{arch,name,parameters}`, `contextLength`, `quant`, `allFiles[].absPath`, plus `conflicts`, `unclassifiedFiles`, `unresolvedVirtualModels`, `badModels`, `errors` | where a model's bytes are, and LM Studio's own verdict on ambiguity | serving: it is a cache, not the CLI's answer |
+| `.internal/model-data.json` | `[[identifier, {lastLoadedTimestamp, lastAttemptedToLoadTimestamp}]]` | last-used, which is what an idle/eviction policy needs | models never loaded (they are absent, not zero) |
+| `.internal/gguf-metadata-cache.json` | abs path -> `{mtimeMs, fileSizeBytes, metadata}` | cheap file truth without opening GGUFs | freshness (it is a cache keyed by mtime) |
+| `settings.json` | `downloadsFolder`, `modelLoadingGuardrails` | the models root (`C:\Software\LMStudio` here) and the app's own load guardrail (`{mode: "high", customThresholdBytes: 4 GiB, alwaysAllowLoadAnyway: false}`) | model inventory |
+| `.internal/download-jobs-info.json` | `jobs[]` with `jobIdentifier`, `jobState.completedTimestamp`, task URLs | engine pack provenance | download times for models: 40 of 41 jobs here are `backendDownload:*`, only one is `modelDownload:*` |
+
+So: when did a model arrive is answered by `containingDirMtime` and file
+mtimes, cross-checked against `sizeBytes` -- never by the download ledger.
+This box: 23 GGUF files, 114.5 GiB, 14 `lms ls` rows over 16 index-cache
+entries, newest first `voxtral-mini-4b-realtime-2602` (2.6 GiB, today),
+`gemma-4-e4b-it-qat`, two rows for the `gemma-4-e2b` repo, `muse-glimmer-1.5-30b`
+(15.8 GiB), `qwen4-ud` (22.8 GiB, sharded), the `qwen4-35b-a3b` family
+(strata-ple GGUF + compact, PolyStrata's derived artifacts beside them), then
+the 2025 models.
+
+Two index shapes that are not models and must not be routable, both learned
+from real rows rather than imagined:
+
+- a **vision projector indexed as a model**: in the `gemma-4-e2b` repo,
+  `gemma-4-e2b-it-mmproj.gguf` is its own `modelKey` with architecture `clip`.
+  Loading it as a model is a guaranteed failure, so a modelKey whose identifier
+  ends in `.gguf` (rather than naming a directory) is a projector or a
+  fragment, not a model.
+- a **hub alias**: `qwen/qwen3.6-35b-a3b` has `path = "qwen/qwen3.6-35b-a3b"`,
+  which resolves under `~\.lmstudio\hub\models\...` where there are no bytes;
+  the real 20.6 GiB lives in `lmstudio-community\Qwen3.6-35B-A3B-GGUF`. A
+  virtual entry is *unverifiable*, which is different from *missing*, and the
+  disk cross-check has to say so instead of warning about a deleted file.
+
+Neither rule is enforced by this build yet; both are phase-2 validation rules.
+
+Duplication is LM Studio's own finding, not the wrapper's guess:
+`model-index-cache.json` carries a `conflicts` list, and here it names
+`models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf` and the `Compact.gguf` under
+`main/compact/`, each present under both `models\models\...` and
+`models\strata\models\...`. A full SHA-1 over each of the four files says the
+two `conflicts` are not the same problem:
+
+- `Qwen4-35B-A3B-PLE-Q4.gguf`: identical hashes, 10.73 GiB each -- genuinely
+  one model stored twice, ~10.7 GiB redundant.
+- `Compact.gguf`: same size to the byte (3 586 473 984), **different hashes**.
+  So `conflicts` means "two directories claim this identifier", not "the bytes
+  match". The disk cost is nothing; the real risk is that which file answers
+  the identifier `main/compact/Compact.gguf` depends on index resolution order,
+  and here the two copies were last written 11 h apart.
+
+Nothing in the wrapper deletes a model: the operator decides which copy is
+canonical, because the two trees belong to different products.
+
+That last clause matters more than it sounds: the model directory is shared.
+`models\models\qwen4-35b-a3b` holds the two GGUFs above next to PolyStrata's
+own derived artifacts -- `Qwen4-35B-A3B-Compact.strata` (14.2 GiB),
+`Qwen4-35B-A3B-Vision.strata`, `main/compact/pack/dense.bin` (1.7 GiB),
+`profile.bin`, `.done` and `.prepared.json` markers -- about 16.7 GiB of a
+different product's state, written by a different program, inside LM Studio's
+tree. This is why the wrapper's scans match `.gguf` only, why a file is looked
+for by joining the index's own relative path onto each model root
+(`find_model_file`) rather than by walking the tree, and why no wrapper path
+writes inside a model directory at all: a "clean the model folder" feature
+would destroy PolyStrata's weights while looking like tidy-up.
+
+The scan's first real catch was the newest download: `voxtral_realtime`
+(`voxtral-mini-4b-realtime-2602`) is mentioned by none of the 25 installed
+packs, so it is refused before any load attempt -- the automatic tier earning
+its keep on the day the model arrived.
 
 ## What phase 1 implements
 
@@ -296,14 +377,18 @@ app is hosting)`, `jit loading enabled`, `engine pack missing <name>@<ver>`,
    this phase can change LM Studio's state; the client refuses mutating
    commands by allowlist, not by convention.
 2. **LmStudioDriver.** ensure_up/down, JIT assertion, exclusivity within its
-   own backends, TTL + reaper sleep, server ownership.
+   own backends, TTL + reaper sleep, server ownership. Plus the two store rules
+   this phase only documents: a `modelKey` whose identifier ends in `.gguf` is
+   a projector or fragment and is not routable, and a `path` that resolves to
+   no bytes is reported as *unverifiable* (a hub/virtual entry) rather than
+   *missing*.
 3. **Engine policy** with drift modes and reload-on-engine-change.
 4. **Cross-backend admission groups** (LM Studio vs PolyStrata vs Strata on one
    GPU) plus `--estimate-only` pre-flight against `vram_budget_mib`.
-5. **Hardening.** A fake `lms` stub in the test suite emitting the verified
-   JSON above, so driver logic is deterministic without LM Studio installed;
-   plus a golden test parsing `lms load --help`, so a CLI rename breaks CI
-   instead of production (the CLI moved `f2451dc` -> `8099d2a` during this work).
+5. **Hardening.** A golden test parsing `lms load --help`, so a CLI rename
+   breaks CI instead of production (the CLI moved `f2451dc` -> `8099d2a` during
+   this work). The fake `lms` stub the driver needs already exists: every test
+   here runs without LM Studio installed.
 
 ## Non-goals
 
