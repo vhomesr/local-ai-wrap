@@ -16,17 +16,18 @@ heavy inference services run only while in demand.
   `idle_timeout_s` with zero in-flight requests. Stop = Windows service
   stop (`sc.exe stop`) or process terminate for command backends.
   `idle_timeout_s = 0` means never auto-stop.
-  An `lmstudio` backend is never reaped: there is no process to stop, and
-  putting a model to sleep is the driver's job (`--ttl` at load, phase 2),
-  not the reaper's.
+  An `lmstudio` backend has no process to stop: idle means `lms unload` of
+  its own identifier, with `--ttl` at load as the primary and the reaper as
+  the backstop ([LMSTUDIO.md](LMSTUDIO.md)).
 - **Backends are config, not code.** Each `[[backends]]` entry: name,
   `base_url`, health path, and either `service_name` (Windows service,
   controlled via `sc.exe`) or `command` (argv list, spawned/terminated).
   `models` lists model names routed to it; `default = true` catches
   unknown/absent model fields. Route prefix `/b/<name>/...` forces a
   backend regardless of model.
-  A third kind, `kind = "lmstudio"`, owns no process at all: its lifecycle
-  belongs to LM Studio, so the wrapper never starts, stops or reaps it
+  A third kind, `kind = "lmstudio"`, owns no process at all: the supervisor
+  belongs to LM Studio, which the wrapper never starts, stops or kills. What
+  it does own, when asked to, is the REST server and which model is resident
   ([LMSTUDIO.md](LMSTUDIO.md)).
 - **Passthrough is transparent.** Method, path, query, headers (minus
   hop-by-hop), body forwarded as-is; status/headers/body streamed back.

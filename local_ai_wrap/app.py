@@ -52,6 +52,9 @@ class Backend:
     # lmstudio backends (docs/LMSTUDIO.md): desired state, not process control.
     resident: str = lmstudio.RESIDENT_AUTO
     identifier: str = ""
+    drain_timeout_s: float = 30.0
+    server_idle_timeout_s: float = 1800.0
+    allow_foreign_resident: bool = False
 
     # runtime state
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -118,13 +121,24 @@ class Config:
 
 _BACKEND_KEYS = {"name", "base_url", "service_name", "command", "health_path",
                  "idle_timeout_s", "start_timeout_s", "models", "default",
-                 "kind", "resident", "identifier"}
+                 "kind", "resident", "identifier", "drain_timeout_s",
+                 "server_idle_timeout_s", "allow_foreign_resident",
+                 "group", "exclusive", "estimate"}
 _TOP_KEYS = {"listen_host", "listen_port", "log_path", "admin_auth",
              "admin_token", "backends", "runtime"}
 # Only these keys may appear on an lmstudio backend in this build: a key is
 # accepted only when this build actually reads it, so a config copied out of
 # the design doc fails at check-config instead of silently doing nothing.
-_LMSTUDIO_ONLY_KEYS = {"service_name", "command", "start_timeout_s"}
+# Which keys belong to which kind, in both directions: a service backend may
+# not ask to be resident, and an lmstudio backend may not ask to be a process.
+# Silently ignoring the wrong key is how a config ends up meaning something
+# other than what it says.
+_PROCESS_KEYS = {"service_name", "command"}
+_LMSTUDIO_KEYS = {"resident", "identifier", "drain_timeout_s",
+                  "server_idle_timeout_s", "allow_foreign_resident"}
+# Named in the design contract but not read yet: refused, not ignored, and the
+# message says which phase acts on them.
+_FUTURE_BACKEND_KEYS = {"group", "exclusive", "estimate"}
 
 
 def load_config(path: str | Path) -> Config:
@@ -170,15 +184,28 @@ def load_config(path: str | Path) -> Config:
         seen.add(e["name"])
         kind = _resolve_kind(e)
         if kind == KIND_LMSTUDIO:
-            forbidden = sorted(set(e) & _LMSTUDIO_ONLY_KEYS)
+            forbidden = sorted(set(e) & _PROCESS_KEYS)
             if forbidden:
                 raise ConfigError(
                     f"backend {e['name']!r}: kind = \"lmstudio\" backends are not "
                     f"processes the wrapper owns, so {forbidden} are not allowed")
-        elif bool(e.get("service_name")) == bool(e.get("command")):
+        else:
+            if bool(e.get("service_name")) == bool(e.get("command")):
+                raise ConfigError(
+                    f"backend {e['name']!r}: exactly one of service_name/command "
+                    "required (or kind = \"lmstudio\")")
+            forbidden = sorted(set(e) & _LMSTUDIO_KEYS)
+            if forbidden:
+                raise ConfigError(
+                    f"backend {e['name']!r}: {forbidden} describe residency, which "
+                    "only kind = \"lmstudio\" backends have; a service or command "
+                    "backend is started and stopped as a whole")
+        deferred = sorted(set(e) & _FUTURE_BACKEND_KEYS)
+        if deferred:
             raise ConfigError(
-                f"backend {e['name']!r}: exactly one of service_name/command "
-                "required (or kind = \"lmstudio\")")
+                f"backend {e['name']!r}: not implemented by this build: {deferred} "
+                "(admission groups arrive with docs/LMSTUDIO.md phase 4; remove "
+                "them or wait for that phase)")
         health_path = e.get("health_path")
         if health_path is None:
             health_path = LMSTUDIO_HEALTH if kind == KIND_LMSTUDIO else "/health"
@@ -192,7 +219,15 @@ def load_config(path: str | Path) -> Config:
             kind=kind,
             resident=str(e.get("resident", lmstudio.RESIDENT_AUTO)),
             identifier=str(e.get("identifier") or f"wrap-{e['name']}"),
+            drain_timeout_s=float(e.get("drain_timeout_s", 30.0)),
+            server_idle_timeout_s=float(e.get("server_idle_timeout_s", 1800.0)),
+            allow_foreign_resident=bool(e.get("allow_foreign_resident", False)),
         )
+        if backend.drain_timeout_s < 0 or backend.server_idle_timeout_s < 0:
+            raise ConfigError(
+                f"backend {backend.name!r}: drain_timeout_s and "
+                "server_idle_timeout_s must be >= 0 (0 means: do not wait / "
+                "never stop the server)")
         for model in backend.models:
             if model in claimed:
                 # Not cosmetic: two backends claiming one model is the
@@ -333,20 +368,49 @@ def ensure_started(b: Backend) -> None:
         raise RuntimeError(f"backend {b.name}: {b.last_error}")
 
 
-def ensure_available(b: Backend) -> None:
+def ensure_available(b: Backend, driver=None) -> None:
     """Reach an answerable state, or raise RuntimeError naming the stage.
 
-    Managed backends are started here. An lmstudio backend is only checked:
-    starting it is phase 2, and a clear 502 beats a hang either way.
+    Managed backends are started here. An lmstudio backend's REST server is
+    started only when the wrapper owns it (runtime.lmstudio.server_ownership);
+    with "never", or with no [runtime.lmstudio] table at all, phase 1's
+    behaviour stands -- check it, name the reason, never start it.
+
+    Residency is deliberately a separate step (Wrap.ensure_resident): admission
+    has to be able to refuse a doomed model before anything expensive starts.
     """
     if b.managed:
         ensure_started(b)
         return
-    if not backend_healthy(b):
-        raise RuntimeError(
-            f"backend {b.name}: LM Studio's REST server is not answering "
-            f"{b.health_path} on {b.base_url}; this build does not start it "
-            "(docs/LMSTUDIO.md phase 1)")
+    if driver is None or driver.rt.server_ownership == "never":
+        if not backend_healthy(b):
+            who = ('runtime.lmstudio.server_ownership = "never" says the operator '
+                   "starts it" if driver is not None else
+                   "no [runtime.lmstudio] table means the wrapper never starts it")
+            raise RuntimeError(
+                f"backend {b.name}: LM Studio's REST server is not answering "
+                f"{b.health_path} on {b.base_url}; {who}")
+        b.last_activity = time.time()
+        return
+    with b.lock:
+        if backend_healthy(b):
+            b.last_activity = time.time()
+            return
+        try:
+            driver.server_up()
+        except lmstudio.LmsError as e:
+            b.last_error = str(e)
+            raise RuntimeError(f"backend {b.name}: {e}") from None
+        deadline = time.time() + b.start_timeout_s
+        while time.time() < deadline:
+            if backend_healthy(b):
+                b.last_error = None
+                b.last_activity = time.time()
+                return
+            time.sleep(0.5)
+        b.last_error = (f"LM Studio's REST server did not answer {b.health_path} "
+                        f"within {b.start_timeout_s}s of `lms server start`")
+        raise RuntimeError(f"backend {b.name}: {b.last_error}")
 
 
 def stop_backend(b: Backend) -> None:
@@ -445,7 +509,8 @@ def extract_metrics(payload: bytes) -> dict:
 class Wrap:
     def __init__(self, cfg: Config, reaper_interval_s: float = 10.0,
                  lms: lmstudio.LmsClient | None = None,
-                 snapshot_ttl_s: float = 2.0, policy_ttl_s: float = 20.0):
+                 snapshot_ttl_s: float = 2.0, policy_ttl_s: float = 20.0,
+                 driver: lmstudio.LmStudioDriver | None = None):
         self.cfg = cfg
         self.log = MetricsLog(cfg.log_path)
         self.started_at = time.time()
@@ -454,6 +519,7 @@ class Wrap:
         self.policy_ttl_s = policy_ttl_s
         self._reaper_stop = threading.Event()
         self._lms = lms
+        self._driver = driver
         self._snapshot: lmstudio.Observation | None = None
         self._snapshot_at = 0.0
         self._snapshot_lock = threading.Lock()
@@ -465,6 +531,21 @@ class Wrap:
         if self._lms is None:
             self._lms = lmstudio.LmsClient(self.cfg.lmstudio)
         return self._lms
+
+    def lmstudio_driver(self) -> lmstudio.LmStudioDriver | None:
+        """The write side, sharing the one client so probes stay single-sourced.
+
+        None when there is no [runtime.lmstudio] table: then lmstudio backends
+        are proxied and observed only, which is exactly phase 1's behaviour and
+        what a config that never asked for the driver should keep doing.
+        """
+        if self._driver is not None:
+            return self._driver          # injected (tests, or a caller's own driver)
+        if self.cfg.lmstudio is None:
+            return None
+        self._driver = lmstudio.LmStudioDriver(self.cfg.lmstudio,
+                                               client=self.lmstudio_client())
+        return self._driver
 
     def lmstudio_snapshot(self, refresh: bool = False,
                           ttl: float | None = None) -> lmstudio.Observation | None:
@@ -510,12 +591,59 @@ class Wrap:
             return None      # cannot tell is not a reason to refuse
         return lmstudio.route_refusal(rt, b, model, obs)
 
+    def ensure_available(self, b: Backend) -> None:
+        """The module helper, with the driver attached when there is one."""
+        ensure_available(b, None if b.managed else self.lmstudio_driver())
+
+    def ensure_resident(self, b: Backend, model: str | None) -> None:
+        """Load what this request needs, if it is not already resident.
+
+        Only the resident *desired state* is decided here; the rules about what
+        may be loaded at all were already answered by route_refusal. Raises
+        RuntimeError (LmsError is one) naming why LM Studio cannot do it.
+        """
+        if b.managed:
+            return
+        rt = self.cfg.lmstudio
+        driver = self.lmstudio_driver()
+        if rt is None or driver is None:
+            return
+        if b.resident != lmstudio.RESIDENT_AUTO:
+            # A pinned resident is a promise about which model is warm. Serving
+            # something else from it would be a silent load, so refuse instead.
+            if model and model != b.resident:
+                raise RuntimeError(
+                    f"backend {b.name}: resident = {b.resident!r} pins one model, "
+                    f"so {model!r} cannot be served by it; use resident = \"auto\" "
+                    "to let the last requested model be the resident one")
+            desired = b.resident
+        else:
+            desired = model
+        if not desired:
+            return       # nothing named to route on; serve whatever is warm
+        result = driver.ensure_resident(
+            b.identifier, desired,
+            # No `ours`: on one card, another wrapper backend's resident model is
+            # as foreign as the GUI's. Refusing is the honest default until
+            # phase 4's `group` makes co-residency a declared decision; the
+            # message names allow_foreign_resident for whoever needs it today.
+            ttl_s=(b.idle_timeout_s if b.idle_timeout_s > 0 else None),
+            context_length=rt.load.context_length, gpu=rt.load.gpu,
+            parallel=rt.load.parallel,
+            allow_foreign=b.allow_foreign_resident,
+            timeout_s=b.start_timeout_s)
+        b.last_activity = time.time()
+        if result["action"] != "kept":
+            self.log.write({"ts": time.time(), "event": "resident",
+                            "backend": b.name, "model": desired,
+                            "action": result["action"]})
+
     def reaper(self):
         while not self._reaper_stop.wait(self.reaper_interval_s):
             now = time.time()
             for b in self.cfg.backends:
                 if not b.managed:
-                    continue     # LM Studio owns that lifecycle (docs/LMSTUDIO.md)
+                    continue   # LM Studio owns that lifecycle; see _reap_lmstudio
                 if (b.idle_timeout_s > 0 and b.in_flight == 0
                         and b.last_activity
                         and now - b.last_activity > b.idle_timeout_s
@@ -523,6 +651,82 @@ class Wrap:
                     stop_backend(b)
                     self.log.write({"ts": now, "event": "idle_stop",
                                     "backend": b.name})
+            self._reap_lmstudio(now)
+
+    def _reap_lmstudio(self, now: float) -> None:
+        """Sleep contract, second layer (docs/LMSTUDIO.md, Sleep).
+
+        `--ttl` is the primary: LM Studio evicts correctly and survives this
+        process dying. This is the backstop for what TTL cannot cover -- a model
+        we loaded with a TTL that was mis-set, or one left resident by a request
+        that never finished. It only ever unloads our own identifiers: a model
+        the operator loaded by hand stays LM Studio's, exactly like the REST
+        server. `lms ps` is read once per tick for all lmstudio backends, and a
+        probe failure is simply a tick in which nothing is known.
+        """
+        backends = [b for b in self.cfg.backends if not b.managed]
+        driver = self.lmstudio_driver() if backends else None
+        if driver is None:
+            return
+        try:
+            rows = driver.client.ps()
+        except lmstudio.LmsError:
+            return
+        for b in backends:
+            row = next((r for r in rows if r.get("identifier") == b.identifier), None)
+            if row is None or b.in_flight:
+                continue
+            if b.idle_timeout_s <= 0:
+                continue       # explicitly never sleep
+            # Idle on *both* clocks: LM Studio's `lastUsedTime` and the
+            # wrapper's own activity, whichever saw something most recently.
+            # A request that is between admission and proxying has in_flight 0
+            # and a fresh last_activity, and the reaper must not unload the
+            # model it is about to use.
+            ages = [a for a in (lmstudio.age_s(row.get("lastUsedTime")),
+                                (now - b.last_activity) if b.last_activity else None)
+                    if a is not None]
+            if not ages:
+                continue                # no clock, no evidence of idleness
+            age = min(ages)
+            if age <= b.idle_timeout_s:
+                continue
+            outcome = driver.unload_if_ours(b.identifier, b.drain_timeout_s,
+                                            lambda b=b: b.in_flight)
+            self.log.write({"ts": now, "event": "idle_stop", "backend": b.name,
+                            "reason": "reaper", "model": row.get("modelKey"),
+                            "outcome": outcome, "idle_for_s": round(age, 1)})
+        self._reap_rest_server(now, backends, driver, rows)
+
+    def _reap_rest_server(self, now: float, backends: list[Backend],
+                          driver, rows: list[dict]) -> None:
+        """Stop the REST server only if we started it and nothing of ours is left.
+
+        One resource shared with the desktop app, so every lmstudio backend has
+        a veto: any server_idle_timeout_s = 0 means "keep it up", and anything
+        still resident under one of our identifiers means the server is in use.
+        `rows` is this tick's `lms ps`, reused rather than probed twice.
+        """
+        if not driver.server_started_by_us or any(b.in_flight for b in backends):
+            return
+        timeouts = [b.server_idle_timeout_s for b in backends]
+        if any(t <= 0 for t in timeouts):
+            return
+        ours = {b.identifier for b in backends}
+        if any(r.get("identifier") in ours for r in rows):
+            return
+        latest = max((b.last_activity for b in backends if b.last_activity),
+                     default=0.0)
+        idle_for = now - latest if latest else 0.0
+        if idle_for < min(timeouts):
+            return
+        try:
+            if driver.server_down():
+                self.log.write({"ts": now, "event": "server_stop",
+                                "reason": "idle", "idle_for_s": round(idle_for, 1)})
+        except lmstudio.LmsError as e:
+            self.log.write({"ts": now, "event": "server_stop_failed",
+                            "error": str(e)})
 
     def stop_reaper(self):
         self._reaper_stop.set()
@@ -612,7 +816,7 @@ def make_handler(wrap: Wrap):
                 refresh = urllib.parse.parse_qs(query).get("refresh") == ["1"]
                 obs = wrap.lmstudio_snapshot(refresh)
                 view = (lmstudio.models_view(cfg, obs) if path == "/wrap/models"
-                        else lmstudio.runtime_view(cfg, obs))
+                        else lmstudio.runtime_view(cfg, obs, wrap.lmstudio_driver()))
                 return self._send_json(200, view)
             parts = path.strip("/").split("/")
             if (method == "POST" and len(parts) == 4 and parts[:2] == ["wrap", "services"]
@@ -644,7 +848,7 @@ def make_handler(wrap: Wrap):
                       "method": method, "path": path, "status": None,
                       "latency_s": None, "ttft_s": None, "error": None}
             try:
-                ensure_available(b)
+                wrap.ensure_available(b)
             except RuntimeError as e:
                 record.update(status=502, error=str(e),
                               latency_s=round(time.time() - started, 3),
@@ -662,6 +866,18 @@ def make_handler(wrap: Wrap):
                               memory=memory_pressure())
                 wrap.log.write(record)
                 return self._send_json(503, {"error": refusal, "backend": b.name})
+            try:
+                # Residency after admission, never before: a model this engine
+                # cannot run is refused in milliseconds, while loading one it can
+                # run costs minutes. LmsError is a RuntimeError, so a load LM
+                # Studio refused arrives as the same 502-with-reason shape.
+                wrap.ensure_resident(b, model)
+            except RuntimeError as e:
+                record.update(status=502, error=str(e),
+                              latency_s=round(time.time() - started, 3),
+                              memory=memory_pressure())
+                wrap.log.write(record)
+                return self._send_json(502, {"error": str(e), "backend": b.name})
             b.in_flight += 1; b.requests += 1; b.last_activity = time.time()
             tail = bytearray()
             try:

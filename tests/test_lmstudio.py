@@ -208,7 +208,11 @@ def lm_config(tmp_path, home=None, models=(MODEL,), extra="", runtime_extra="",
         f'[[backends]]\nkind = "lmstudio"\nname = "lmstudio"\n'
         f'base_url = "http://127.0.0.1:1234"\nmodels = {list(models)!r}\n{extra}\n'
     )
-    return load_config(write_config(tmp_path, body))
+    cfg = load_config(write_config(tmp_path, body))
+    # Never let a test point at a real LM Studio: the driver would then load
+    # models and open ports on the machine running the suite.
+    assert not Path(cfg.lmstudio.bin).exists(), cfg.lmstudio.bin
+    return cfg
 
 
 def static_errors(cfg):
@@ -275,8 +279,10 @@ def test_one_model_one_owner(tmp_path):
 def test_keys_this_build_does_not_read_are_refused(tmp_path):
     home = make_home(tmp_path)
     base = f'[runtime.lmstudio]\nhome = "{toml_path(home)}"\n'
-    for key, fragment in (("vram_budget_mib", "vram_budget_mib = 7680\n"),
-                          ("allow_daemon_restart", "allow_daemon_restart = true\n")):
+    future = (("vram_budget_mib", "vram_budget_mib = 7680\n"),
+              ("allow_daemon_restart", "allow_daemon_restart = true\n"),
+              ("estimate", "estimate = true\n"))
+    for key, fragment in future:
         try:
             load_config(write_config(tmp_path, base + fragment +
                                      '[[backends]]\nname="a"\nservice_name="A"\n'
@@ -284,13 +290,34 @@ def test_keys_this_build_does_not_read_are_refused(tmp_path):
             assert False, f"expected ConfigError for {key}"
         except ConfigError as e:
             assert "not implemented" in str(e) and key in str(e)
+    # gpu/parallel became real in phase 2 (they are `lms load` flags); the
+    # speculative family is still only designed.
     try:
-        load_config(write_config(tmp_path, base + "\n[runtime.lmstudio.load]\ngpu = \"max\"\n"
+        load_config(write_config(tmp_path, base + "\n[runtime.lmstudio.load]\n"
+                                 'speculative = "mtp"\n'
                                  '[[backends]]\nname="a"\nservice_name="A"\n'
                                  'base_url="http://x:1"\n', name="load.toml"))
-        assert False, "expected ConfigError for load.gpu"
+        assert False, "expected ConfigError for load.speculative"
     except ConfigError as e:
-        assert "not implemented" in str(e) and "gpu" in str(e)
+        assert "not implemented" in str(e) and "speculative" in str(e)
+    for fragment in ('group = "gpu0"\n', 'exclusive = true\n'):
+        try:
+            load_config(write_config(tmp_path, base +
+                                     '[[backends]]\nname="a"\nkind="lmstudio"\n'
+                                     'base_url="http://x:1"\n' + fragment,
+                                     name="group.toml"))
+            assert False, f"expected ConfigError for {fragment!r}"
+        except ConfigError as e:
+            assert "not implemented" in str(e) and "phase 4" in str(e)
+    # residency keys belong to lmstudio backends only, in both directions
+    try:
+        load_config(write_config(tmp_path, base +
+                                 '[[backends]]\nname="a"\nservice_name="A"\n'
+                                 'base_url="http://x:1"\nresident = "x"\n',
+                                 name="pin.toml"))
+        assert False, "expected ConfigError for resident on a service backend"
+    except ConfigError as e:
+        assert "residency" in str(e)
     # an unknown key is still simply unknown
     try:
         load_config(write_config(tmp_path, base + "nonsense = 1\n"
@@ -299,6 +326,26 @@ def test_keys_this_build_does_not_read_are_refused(tmp_path):
         assert False, "expected ConfigError"
     except ConfigError as e:
         assert "unknown keys" in str(e)
+
+
+def test_load_flags_are_normalised_at_config_time(tmp_path):
+    """gpu/parallel are validated here, so the driver never argues with `lms`."""
+    home = make_home(tmp_path)
+    cfg = load_config(write_config(
+        tmp_path,
+        f'[runtime.lmstudio]\nhome = "{toml_path(home)}"\n'
+        '[runtime.lmstudio.load]\ncontext_length = 4096\ngpu = "MAX"\nparallel = 4\n'
+        '[[backends]]\nname="a"\nkind="lmstudio"\nbase_url="http://x:1"\n',
+        name="loadok.toml"))
+    assert (cfg.lmstudio.load.gpu, cfg.lmstudio.load.parallel) == ("max", 4)
+    for bad in ('gpu = "sometimes"', "gpu = 4", "parallel = 0", "parallel = -1"):
+        with pytest.raises(ConfigError):
+            load_config(write_config(
+                tmp_path,
+                f'[runtime.lmstudio]\nhome = "{toml_path(home)}"\n'
+                f"[runtime.lmstudio.load]\n{bad}\n"
+                '[[backends]]\nname="a"\nkind="lmstudio"\nbase_url="http://x:1"\n',
+                name="loadbad.toml"))
 
 
 def test_runtime_value_vocabulary_is_enforced(tmp_path):
@@ -726,6 +773,12 @@ def test_stopped_rest_server_is_a_warning(tmp_path):
     errors, warnings = validate(cfg, observe(cfg.lmstudio, client))
     assert errors == []
     assert any("REST server is stopped" in w for w in warnings)
+    # and it tells the operator which of the two cases they are in
+    assert any("lms server start" in w for w in warnings)
+    cfg.lmstudio.server_ownership = "never"
+    _, warnings = validate(cfg, observe(cfg.lmstudio, client))
+    assert any('server_ownership = "never"' in w for w in warnings)
+    assert not any("lms server start" in w for w in warnings)
 
 
 # --- GGUF header ------------------------------------------------------------
@@ -974,10 +1027,17 @@ def test_management_refuses_to_lifecycle_an_unowned_backend(tmp_path):
 
 
 def test_proxy_fails_fast_when_the_rest_server_is_down(tmp_path):
-    """A 502 that names the stage, not a hang and not a traceback."""
-    cfg = lm_config(tmp_path)
+    """A 502 that names the stage, not a hang and not a traceback.
+
+    With ownership left to the operator, `lms server start` is never attempted:
+    that is phase 1's behaviour and it stays the default for a wrapper that was
+    not told to own the server.
+    """
+    cfg = lm_config(tmp_path, runtime_extra='server_ownership = "never"\n')
     cfg.backends[1].base_url = f"http://127.0.0.1:{test_wrap.free_port()}"
-    srv, port = test_wrap.serve(Wrap(cfg, lms=FakeClient(store=[ls_record()])))
+    driver = FakeDriver(cfg.lmstudio)
+    srv, port = test_wrap.serve(Wrap(cfg, lms=FakeClient(store=[ls_record()]),
+                                     driver=driver))
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         conn.request("POST", "/v1/chat/completions",
@@ -986,7 +1046,70 @@ def test_proxy_fails_fast_when_the_rest_server_is_down(tmp_path):
         resp = conn.getresponse()
         body = json.loads(resp.read())
         assert resp.status == 502
-        assert "does not start it" in body["error"] and body["backend"] == "lmstudio"
+        assert "server_ownership" in body["error"] and body["backend"] == "lmstudio"
+        assert driver.calls == [], "the wrapper must not start what it does not own"
+    finally:
+        srv.shutdown()
+
+
+def test_proxy_starts_the_rest_server_when_the_wrapper_owns_it(tmp_path):
+    """The same request, with ownership granted: started, then served.
+
+    The backend points at a closed port until the driver's `server_up()` opens
+    one, which is exactly how it looks on a real box at 03:00.
+    """
+    ports = []
+    cfg = lm_config(tmp_path)
+    backend = cfg.backends[1]
+    backend.base_url = "http://127.0.0.1:1"        # nothing is listening yet
+    backend.start_timeout_s = 20
+
+    driver = FakeDriver(cfg.lmstudio)
+
+    def server_up():
+        driver.calls.append(("server", "start"))
+        test_wrap.fake_backend_server(ports)       # the REST server "comes up"
+        backend.base_url = f"http://127.0.0.1:{ports[0]}"
+        driver.server_started_by_us = True
+        return "started"
+
+    driver.server_up = server_up
+    srv, port = test_wrap.serve(Wrap(cfg, lms=FakeClient(store=[ls_record()]),
+                                     driver=driver))
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        conn.request("POST", "/v1/chat/completions",
+                     body=json.dumps({"model": MODEL, "messages": []}),
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        assert resp.status == 200, data
+        assert ("server", "start") in driver.calls
+        assert driver.server_started_by_us is True
+        # residency asked for the model the client named, at the configured ctx
+        assert ("load", MODEL, "wrap-lmstudio") in driver.calls
+        assert driver.last_ensure["context_length"] == cfg.lmstudio.load.context_length
+        assert driver.last_ensure["ttl_s"] == backend.idle_timeout_s
+    finally:
+        srv.shutdown()
+
+
+def test_proxy_reports_why_the_server_would_not_start(tmp_path):
+    """`lms server start` failing is a 502 with LM Studio's reason, not a hang."""
+    cfg = lm_config(tmp_path)
+    cfg.backends[1].base_url = f"http://127.0.0.1:{test_wrap.free_port()}"
+    driver = FakeDriver(server_up_raises="lms server start failed rc=1: port busy")
+    srv, port = test_wrap.serve(Wrap(cfg, lms=FakeClient(store=[ls_record()]),
+                                     driver=driver))
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", "/v1/chat/completions",
+                     body=json.dumps({"model": MODEL, "messages": []}),
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        body = json.loads(resp.read())
+        assert resp.status == 502 and "port busy" in body["error"], body
+        assert cfg.backends[1].requests == 0
     finally:
         srv.shutdown()
 
@@ -1029,7 +1152,8 @@ def test_proxy_passes_through_to_a_backend_it_does_not_own(tmp_path):
     fake = test_wrap.fake_backend_server(ports)
     cfg = lm_config(tmp_path)
     cfg.backends[1].base_url = f"http://127.0.0.1:{ports[0]}"
-    srv, port = test_wrap.serve(Wrap(cfg, lms=FakeClient(store=[ls_record()])))
+    srv, port = test_wrap.serve(Wrap(cfg, lms=FakeClient(store=[ls_record()]),
+                                     driver=FakeDriver()))
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         conn.request("POST", "/v1/chat/completions",
@@ -1079,3 +1203,361 @@ def test_reaper_ignores_backends_it_does_not_own(tmp_path):
     events = [json.loads(line) for line in log.read_text().splitlines()]
     stopped = {e["backend"] for e in events if e.get("event") == "idle_stop"}
     assert stopped == {"stub"}, events
+
+
+# --- the driver (phase 2) ----------------------------------------------------
+
+class FakeDriver:
+    """Duck-typed LmStudioDriver: records what the wrapper asked for.
+
+    The wrapper's job is deciding *when* to act; this checks that decision
+    without a live LM Studio. Command construction itself is tested separately,
+    against a stub process.
+    """
+
+    def __init__(self, rt=None, rows=None, server_up_raises=None):
+        self.rt = rt or lmstudio.LmsRuntime()
+        self.rows = list(rows or [])
+        self.client = self                      # the reaper reads ps() off the driver
+        self.calls = []
+        self.server_started_by_us = False
+        self.server_up_raises = server_up_raises
+        self.last_ensure = None
+
+    def ps(self):
+        return list(self.rows)
+
+    def server_up(self):
+        self.calls.append(("server", "start"))
+        if self.server_up_raises:
+            raise lmstudio.LmsError(self.server_up_raises)
+        self.server_started_by_us = True
+        return "started"
+
+    def server_down(self):
+        self.calls.append(("server", "stop"))
+        self.server_started_by_us = False
+        return True
+
+    def ensure_resident(self, identifier, model_key, **kwargs):
+        self.calls.append(("load", model_key, identifier))
+        self.last_ensure = kwargs
+        already = next((r for r in self.rows if r.get("identifier") == identifier
+                        and r.get("modelKey") == model_key), None)
+        if already is None:
+            self.rows = [r for r in self.rows if r.get("identifier") != identifier]
+            self.rows.append({"identifier": identifier, "modelKey": model_key,
+                              "status": "idle"})
+        return {"action": "kept" if already else "loaded",
+                "row": already or self.rows[-1]}
+
+    def unload_if_ours(self, identifier, drain_timeout_s=30.0, in_flight=None):
+        self.calls.append(("unload", identifier))
+        before = len(self.rows)
+        self.rows = [r for r in self.rows if r.get("identifier") != identifier]
+        return "unloaded" if len(self.rows) < before else "absent"
+
+
+def make_driver(tmp_path, client=None, argv=None, **runtime_kw):
+    """A driver over a fake home: JIT off, and no real LM Studio within reach.
+
+    Tests that only care about argv still need somewhere for the JIT check to
+    read; leaving it at the default home would make the suite depend on what
+    the machine running it happens to have installed.
+    """
+    rt = lmstudio.LmsRuntime(home=str(make_home(tmp_path)), **runtime_kw)
+    return lmstudio.LmStudioDriver(rt, client=client, argv=argv)
+
+
+def test_driver_allowlist_has_no_kill_path():
+    assert lmstudio.MUTATING == {("load",), ("unload",), ("server", "start"),
+                                 ("server", "stop")}
+    flat = {word for sub in lmstudio.MUTATING for word in sub}
+    for forbidden in ("kill", "delete", "restart", "download", "get", "import",
+                      "upload", "chat"):
+        assert forbidden not in flat, f"{forbidden} must not be reachable"
+
+
+def test_driver_refuses_anything_outside_the_allowlist(tmp_path):
+    driver = make_driver(tmp_path, argv=[sys.executable, "-c", "raise SystemExit(9)"])
+    for sub in (("daemon", "down"), ("runtime", "use"), ("model", "delete"),
+                ("server", "restart")):
+        with pytest.raises(lmstudio.LmsError) as exc:
+            driver._exec(sub)
+        assert "allowlist" in str(exc.value)
+
+
+def test_load_builds_the_verified_command(tmp_path):
+    """`lms load` argv, recorded by a stub process before it refuses the call."""
+    driver = make_driver(tmp_path, argv=make_stub(tmp_path, {}))
+    with pytest.raises(lmstudio.LmsError):        # the stub knows no mutating verbs
+        driver.load("model-x", "wrap-lmstudio", ttl_s=900, context_length=4096,
+                    gpu="0.7", parallel=2)
+    logged = (tmp_path / "calls.log").read_text(encoding="utf-8").strip()
+    # The exact vector `lms load --help` documents -- and no --json, which only
+    # the status subcommands document (docs/LMSTUDIO.md, Driver seam).
+    assert logged == ("load model-x -c 4096 --gpu 0.7 --parallel 2 --ttl 900 "
+                      "--identifier wrap-lmstudio -y")
+
+
+@pytest.mark.parametrize("kwargs,fragment", [
+    (dict(ttl_s=0), "never unloads"),
+    (dict(ttl_s="soon"), "whole number"),
+    (dict(context_length=0), ">= 1"),
+    (dict(gpu="sometimes"), "between 0 and 1"),
+    (dict(gpu=4), "between 0 and 1"),
+    (dict(parallel=0), ">= 1"),
+])
+def test_load_arguments_are_refused_before_the_subprocess(tmp_path, kwargs, fragment):
+    driver = make_driver(tmp_path, argv=[sys.executable, "-c", "raise SystemExit(9)"])
+    with pytest.raises(lmstudio.LmsError, match=fragment):
+        driver.load("model-x", "wrap-lmstudio", **kwargs)
+
+
+def test_load_never_omits_the_identifier(tmp_path):
+    """Without --identifier, unload becomes guesswork."""
+    driver = make_driver(tmp_path, argv=[sys.executable, "-c", "raise SystemExit(9)"])
+    with pytest.raises(lmstudio.LmsError, match="identifier"):
+        driver.load("model-x", "   ")
+    with pytest.raises(lmstudio.LmsError, match="model_key"):
+        driver.load(None, "wrap-lmstudio")
+
+
+def test_unload_never_evicts_everything(tmp_path):
+    """`lms unload` with no argument prompts, and --all is someone else's model."""
+    calls = []
+    driver = make_driver(tmp_path)
+    driver._exec = lambda sub, *flags, **kw: calls.append((sub, flags)) or "ok"
+    assert driver.unload("wrap-lmstudio") == "ok"
+    assert calls == [(("unload",), ("wrap-lmstudio",))]
+    for bad in ("", "   ", None):
+        with pytest.raises(lmstudio.LmsError, match="identifier"):
+            driver.unload(bad)
+
+
+def test_server_up_refuses_when_the_supervisor_is_down():
+    driver = lmstudio.LmStudioDriver(lmstudio.LmsRuntime(),
+                                     client=FakeClient(supervisor=DAEMON_DOWN),
+                                     argv=[sys.executable, "-c", "raise SystemExit(9)"])
+    with pytest.raises(lmstudio.LmsError, match="supervisor not running"):
+        driver.server_up()
+    assert driver.server_started_by_us is False
+
+
+def test_server_up_is_idempotent_and_ownership_is_tracked():
+    client = FakeClient(server=SERVER_UP)
+    driver = lmstudio.LmStudioDriver(lmstudio.LmsRuntime(), client=client)
+    driver._exec = lambda *a, **k: "ok"
+    assert driver.server_up() == "running"                 # already up: hands off
+    assert driver.server_started_by_us is False
+    assert driver.server_down() is False                   # not ours to stop
+    client.server = SERVER_DOWN
+    assert driver.server_up() == "started"
+    assert driver.server_started_by_us is True
+    assert driver.server_down() is True
+    assert driver.server_started_by_us is False
+
+
+def test_driver_refuses_to_act_while_jit_is_on():
+    """The JIT rule is a precondition of every load, not only of check-config."""
+    driver = lmstudio.LmStudioDriver(
+        lmstudio.LmsRuntime(),
+        client=FakeClient(settings={"justInTimeModelLoading": True}))
+    driver._exec = lambda *a, **k: "ok"
+    with pytest.raises(lmstudio.LmsError, match="just-in-time"):
+        driver.load("model-x", "wrap-lmstudio", ttl_s=900)
+
+
+def fake_lms(driver, calls=None):
+    """A subprocess stand-in that moves `ps` the way `lms` would.
+
+    The driver waits for a load to show up in `lms ps`; if a test stubbed the
+    subprocess without moving that list, the driver would correctly report that
+    LM Studio never honoured the request -- so the fake has to keep residency
+    state consistent.
+    """
+    def run(sub, *flags, **kw):
+        if calls is not None:
+            calls.append((" ".join(sub), *flags))
+        if sub == ("load",):
+            key, ident = flags[0], flags[flags.index("--identifier") + 1]
+            driver.client.loaded = [r for r in driver.client.loaded
+                                    if r.get("identifier") != ident]
+            driver.client.loaded.append(ps_record(key, identifier=ident))
+        elif sub == ("unload",):
+            driver.client.loaded = [r for r in driver.client.loaded
+                                    if r.get("identifier") != flags[0]]
+        return "ok"
+    return run
+
+
+def test_ensure_resident_never_two():
+    driver = lmstudio.LmStudioDriver(lmstudio.LmsRuntime(),
+                                     client=FakeClient(loaded=[ps_record(MODEL)]))
+    calls = []
+    driver._exec = fake_lms(driver, calls)
+    out = driver.ensure_resident("wrap-lmstudio", "other-model", ours=("wrap-lmstudio",))
+    assert out["action"] == "loaded"
+    assert calls[0] == ("unload", "wrap-lmstudio")          # unload before switch
+    assert calls[1][0] == "load" and calls[1][1] == "other-model"
+    assert "--identifier" in calls[1] and "wrap-lmstudio" in calls[1]
+
+
+def test_ensure_resident_keeps_what_is_already_warm():
+    driver = lmstudio.LmStudioDriver(lmstudio.LmsRuntime(),
+                                     client=FakeClient(loaded=[ps_record(MODEL)]))
+    driver._exec = lambda *a, **k: pytest.fail("must not mutate a warm model")
+    assert driver.ensure_resident("wrap-lmstudio", MODEL)["action"] == "kept"
+
+
+def test_ensure_resident_refuses_something_elses_model():
+    """Two models on one card is an OOM crash, so the default is to refuse."""
+    driver = lmstudio.LmStudioDriver(
+        lmstudio.LmsRuntime(),
+        client=FakeClient(loaded=[ps_record("gui-chat", identifier="chat")]))
+    calls = []
+    driver._exec = fake_lms(driver, calls)
+    with pytest.raises(lmstudio.LmsError) as exc:
+        driver.ensure_resident("wrap-lmstudio", MODEL, ours=("wrap-lmstudio",))
+    assert "gui-chat" in str(exc.value) and "allow_foreign_resident" in str(exc.value)
+    assert calls == []
+    # the escape hatch the message names actually works
+    out = driver.ensure_resident("wrap-lmstudio", MODEL, ours=("wrap-lmstudio",),
+                                 allow_foreign=True, timeout_s=1)
+    assert out["action"] == "loaded" and calls[0][0] == "load"
+
+
+def test_ensure_resident_reports_a_load_lms_silent_about():
+    """`lms load` returning success while `ps` stays empty is a failure, not luck."""
+    driver = lmstudio.LmStudioDriver(lmstudio.LmsRuntime(), client=FakeClient(loaded=[]))
+    driver._exec = lambda *a, **k: "ok"
+    with pytest.raises(lmstudio.LmsError, match="without"):
+        driver.ensure_resident("wrap-lmstudio", MODEL, timeout_s=0.2)
+
+
+def test_drain_waits_for_a_generation_to_finish():
+    driver = lmstudio.LmStudioDriver(
+        lmstudio.LmsRuntime(),
+        client=FakeClient(loaded=[ps_record(MODEL, status="generating")]))
+    assert driver.drain("wrap-lmstudio", timeout_s=0.2, poll_s=0.05) is False
+    driver.client.loaded = [ps_record(MODEL)]
+    assert driver.drain("wrap-lmstudio", timeout_s=0.2, poll_s=0.05) is True
+    # our own counter counts too: `ps` can lag the wrapper's accounting
+    assert driver.drain("wrap-lmstudio", timeout_s=0.2, poll_s=0.05,
+                        in_flight=lambda: 1) is False
+
+
+def test_reaper_closes_the_rest_server_it_opened(tmp_path):
+    """Only what we started, and only when nothing of ours is left."""
+    driver = FakeDriver()
+    log = tmp_path / "log.jsonl"
+    cfg = Config(listen_port=0, log_path=str(log), backends=[
+        Backend(name="lm", base_url="http://127.0.0.1:1", kind="lmstudio",
+                identifier="wrap-lm", models=["m"], server_idle_timeout_s=1.0)])
+    wrap = Wrap(cfg, driver=driver)
+    driver.server_up()
+    b = cfg.backends[0]
+    b.last_activity = time.time() - 3600
+    wrap._reap_lmstudio(time.time())
+    assert ("server", "stop") in driver.calls
+    assert driver.server_started_by_us is False
+    assert any(e.get("event") == "server_stop"
+               for e in (json.loads(x) for x in log.read_text().splitlines()))
+    # and it keeps the server up while a model of ours is still resident
+    driver2 = FakeDriver(rows=[{"identifier": "wrap-lm", "modelKey": "m"}])
+    wrap2 = Wrap(cfg, driver=driver2)
+    driver2.server_up()
+    b.last_activity = time.time() - 3600
+    wrap2._reap_lmstudio(time.time())
+    assert ("server", "stop") not in driver2.calls
+
+
+def test_reaper_unloads_an_idle_model_we_own(tmp_path):
+    """`--ttl` is the primary; this is the backstop, and it logs what it did."""
+    row = ps_record("m", identifier="wrap-lm")
+    row["lastUsedTime"] = int((time.time() - 3600) * 1000)
+    driver = FakeDriver(rows=[row])
+    log = tmp_path / "log.jsonl"
+    cfg = Config(listen_port=0, log_path=str(log), backends=[
+        Backend(name="lm", base_url="http://127.0.0.1:1", kind="lmstudio",
+                identifier="wrap-lm", models=["m"], idle_timeout_s=1.0)])
+    Wrap(cfg, driver=driver)._reap_lmstudio(time.time())
+    assert ("unload", "wrap-lm") in driver.calls
+    events = [json.loads(x) for x in log.read_text().splitlines()]
+    stop = [e for e in events if e.get("event") == "idle_stop"]
+    assert stop and stop[0]["backend"] == "lm" and stop[0]["outcome"] == "unloaded"
+    # never sleep means never sleep
+    driver2 = FakeDriver(rows=[row])
+    cfg.backends[0].idle_timeout_s = 0
+    Wrap(cfg, driver=driver2)._reap_lmstudio(time.time())
+    assert not any(c[0] == "unload" for c in driver2.calls)
+
+
+def test_the_reaper_trusts_the_fresher_of_the_two_clocks(tmp_path):
+    """LM Studio's `lastUsedTime` can lag a request the wrapper is serving."""
+    row = ps_record("m", identifier="wrap-lm")
+    row["lastUsedTime"] = int((time.time() - 3600) * 1000)
+    log = tmp_path / "log.jsonl"
+    cfg = Config(listen_port=0, log_path=str(log), backends=[
+        Backend(name="lm", base_url="http://127.0.0.1:1", kind="lmstudio",
+                identifier="wrap-lm", models=["m"], idle_timeout_s=1.0)])
+    b = cfg.backends[0]
+    b.last_activity = time.time()                 # a request just arrived
+    driver = FakeDriver(rows=[row])
+    Wrap(cfg, driver=driver)._reap_lmstudio(time.time())
+    assert not any(c[0] == "unload" for c in driver.calls)
+    b.last_activity = time.time() - 3600          # now both agree it is asleep
+    Wrap(cfg, driver=driver)._reap_lmstudio(time.time())
+    assert ("unload", "wrap-lm") in driver.calls
+
+
+def test_resident_pin_refuses_a_different_model_rather_than_loading_it(tmp_path):
+    """resident = "x" is a promise about which model is warm, not a hint."""
+    cfg = lm_config(tmp_path, models=(MODEL, "other-model"),
+                    extra='resident = "other-model"\n')
+    driver = FakeDriver()
+    wrap = Wrap(cfg, lms=FakeClient(store=[ls_record(), ls_record("other-model")]),
+                driver=driver)
+    b = cfg.backends[1]
+    with pytest.raises(RuntimeError, match="pins one model"):
+        wrap.ensure_resident(b, MODEL)
+    assert driver.calls == []
+    wrap.ensure_resident(b, "other-model")           # the pinned one is fine
+    assert ("load", "other-model", "wrap-lmstudio") in driver.calls
+
+
+def test_a_second_backend_is_not_treated_as_our_own_residency(tmp_path):
+    """One card, one model: another backend's model is foreign until phase 4.
+
+    The driver refuses foreign residents unless the caller says which
+    identifiers are "ours"; if the wrapper volunteered its other backends, the
+    refusal would quietly disappear and two models would land on the GPU.
+    """
+    cfg = lm_config(tmp_path)
+    cfg.backends.append(Backend(name="second", base_url="http://127.0.0.1:2",
+                                kind="lmstudio", identifier="wrap-second",
+                                models=["other-model"]))
+    driver = FakeDriver(cfg.lmstudio,
+                        rows=[{"identifier": "wrap-second", "modelKey": "other-model"}])
+    Wrap(cfg, lms=FakeClient(store=[ls_record()]), driver=driver).ensure_resident(
+        cfg.backends[1], MODEL)
+    assert driver.last_ensure.get("ours", ()) == (), driver.last_ensure
+
+
+@pytest.mark.skipif(not Path(lmstudio.LmsRuntime().bin).exists(),
+                    reason="LM Studio is not installed on this machine")
+def test_emitted_flags_still_exist_in_the_installed_cli():
+    """A flag rename breaks the suite, instead of a production load at 03:00.
+
+    Golden against `lms <sub> --help`: every flag this module puts on a command
+    line must still be a flag the installed CLI documents.
+    """
+    import subprocess
+    binary = lmstudio.LmStudioDriver(lmstudio.LmsRuntime()).argv[0]
+    for sub, flags in lmstudio.EMITTED_FLAGS.items():
+        proc = subprocess.run([binary, *sub, "--help"], capture_output=True,
+                              text=True, timeout=120)
+        text = proc.stdout + proc.stderr
+        for flag in flags:
+            assert flag in text, f"`lms {' '.join(sub)} --help` has no {flag}"
+

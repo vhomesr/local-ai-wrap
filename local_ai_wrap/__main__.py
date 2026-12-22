@@ -39,7 +39,8 @@ def _validate(cfg, offline: bool) -> tuple[list[str], list[str]]:
               f"engine={engine.get('name')}@{engine.get('version')}"
               f"{' (drift)' if obs.engines.get('drift') else ''}, "
               f"server={'up' if obs.server.get('running') else 'down'} on "
-              f"{obs.server.get('port', rt.server_port)}, "
+              f"{obs.server.get('port', rt.server_port)}"
+              f" [server_ownership={rt.server_ownership}], "
               f"jit={'on' if obs.settings.get('justInTimeModelLoading') else 'off'}, "
               f"store={len(obs.store)} loaded={len(obs.loaded)}")
     return errors, warnings

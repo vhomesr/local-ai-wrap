@@ -1,25 +1,27 @@
-"""LM Studio discovery: a read-only `lms` client, merged views, validation.
+"""LM Studio under the wrapper: a `lms` client, the driver, views, validation.
 
-This is phase 1 of docs/LMSTUDIO.md: observe and validate, never act. Nothing
-here loads or unloads a model, starts or stops a server, or selects an engine.
-The only writes LM Studio ever sees from this module are the ones its own CLI
-performs while answering a status question.
+Two classes, two allowlists, one rule: what each may do is a whitelist of
+subcommands, not a ban list of verbs. `LmsClient._run` refuses anything outside
+READ_ONLY, so observation cannot mutate anything even by accident;
+`LmStudioDriver._exec` refuses anything outside MUTATING -- `load`, `unload`,
+`server start`, `server stop` -- so there is no kill path and no daemon or
+engine control reachable from this package (docs/LMSTUDIO.md, Driver seam).
 
-The read-only promise is enforced, not assumed: LmsClient._run refuses any
-subcommand outside READ_ONLY, so a future edit cannot turn a probe into a
-mutation by accident.
-
-Two verified properties shape the design:
+Three verified properties shape the design:
 - lifecycle is daemon-side, so residency is read from `lms ps --json` and the
   HTTP server is a separate resource with its own status;
 - `lms daemon status --json` reports `isDaemon`, which is what distinguishes a
-  headless llmster from the desktop app hosting the same service.
+  headless llmster from the desktop app hosting the same service;
+- the mutating commands do not document `--json` (`lms load --help`), so the
+  driver judges them by exit code while the client parses JSON.
 """
 from __future__ import annotations
 
 import json
 import re
 import subprocess
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,11 +44,12 @@ GGUF_ARCH_KEY = "general.architecture"
 # releases and a denylist would fail open.
 READ_ONLY = {("ls",), ("ps",), ("daemon", "status"), ("server", "status")}
 
-# Keys the design contract (docs/LMSTUDIO.md) names but phase 1 does not read.
-# load_config refuses them with a message naming the phase, so a config copied
-# out of the design doc fails at check-config instead of quietly doing nothing.
+# Keys the design contract (docs/LMSTUDIO.md) names but this build does not
+# read. load_config refuses them with a message naming the phase, so a config
+# copied out of the design doc fails at check-config instead of quietly doing
+# nothing. gpu/parallel left this list in phase 2 (they are `lms load` flags).
 FUTURE_RUNTIME_KEYS = {"vram_budget_mib", "allow_daemon_restart", "estimate"}
-FUTURE_LOAD_KEYS = {"gpu", "parallel", "speculative"}
+FUTURE_LOAD_KEYS = {"speculative"}
 
 
 class LmsError(RuntimeError):
@@ -57,8 +60,14 @@ class LmsError(RuntimeError):
 
 @dataclass
 class LmsLoad:
-    """Load parameters validated now and applied by phase 2."""
+    """`lms load` parameters, 1:1 with the flags the driver emits.
+
+    Unset means "ask LM Studio", not "off": --gpu and --parallel are simply not
+    put on the command line, which is the vendor's own automatic placement.
+    """
     context_length: int = 8192
+    gpu: str | None = None            # None | off | max | "0.5"
+    parallel: int | None = None       # None | >= 1
 
 
 @dataclass
@@ -69,6 +78,7 @@ class LmsRuntime:
     supervisor: str = "auto"            # auto | external | llmster
     require_is_daemon: bool = False
     server_port: int = 1234
+    server_ownership: str = "auto"        # auto | never (phase 2: who starts the REST server)
     jit: str = "require_off"            # require_off | allow
     engine: str = "latest-cuda"         # or "llama.cpp-...-avx2", or "...@2.89.0"
     cuda_family: str = "auto"           # auto | cpu | vulkan | 11 | 12 | 13
@@ -135,11 +145,16 @@ def runtime_from_config(table: Any) -> LmsRuntime:
     load_table = table.get("load") or {}
     if not isinstance(load_table, dict):
         raise ValueError("runtime.lmstudio.load must be a table")
-    _reject_unknown(load_table, {"context_length"}, FUTURE_LOAD_KEYS,
-                    "runtime.lmstudio.load")
+    _reject_unknown(load_table, {"context_length", "gpu", "parallel"},
+                    FUTURE_LOAD_KEYS, "runtime.lmstudio.load")
     context_length = int(load_table.get("context_length", 8192))
     if context_length < 1:
         raise ValueError("runtime.lmstudio.load.context_length must be >= 1")
+    # Normalised here, so the driver emits what the operator meant and a bad
+    # value is a config error rather than an lms argument error at 03:00.
+    gpu = None if load_table.get("gpu") is None else _gpu_arg(load_table["gpu"])
+    parallel = (None if load_table.get("parallel") is None
+                else int(_positive_int(load_table["parallel"], "load.parallel")))
     try:
         timeout_s = float(table.get("timeout_s", 20.0))
     except (TypeError, ValueError):
@@ -156,6 +171,8 @@ def runtime_from_config(table: Any) -> LmsRuntime:
                            "supervisor", "runtime"),
         require_is_daemon=bool(table.get("require_is_daemon", False)),
         server_port=int(table.get("server_port", 1234)),
+        server_ownership=_one_of(table.get("server_ownership", "auto"),
+                                 SERVER_OWNERSHIPS, "server_ownership", "runtime"),
         jit=_one_of(table.get("jit", "require_off"), JIT_POLICIES, "jit", "runtime"),
         engine=str(table.get("engine", "latest-cuda")).strip(),
         cuda_family=_one_of(table.get("cuda_family", "auto"), CUDA_FAMILIES,
@@ -166,11 +183,12 @@ def runtime_from_config(table: Any) -> LmsRuntime:
         loadable_archs=_str_list(table.get("loadable_archs"), "loadable_archs"),
         excluded_archs=_str_list(table.get("excluded_archs"), "excluded_archs"),
         model_roots=[str(p) for p in (table.get("model_roots") or [])],
-        load=LmsLoad(context_length=context_length),
+        load=LmsLoad(context_length=context_length, gpu=gpu, parallel=parallel),
     )
 
 
 _RUNTIME_KEYS = {"bin", "home", "supervisor", "require_is_daemon", "server_port",
+                 "server_ownership",
                  "jit", "engine", "cuda_family", "engine_drift", "timeout_s",
                  "loadable_archs", "excluded_archs", "model_roots", "load"}
 
@@ -280,6 +298,321 @@ class LmsClient:
             return json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
+
+
+# --- the write side ---------------------------------------------------------
+
+# The driver's allowlist, deliberately separate from READ_ONLY and just as
+# deliberate: these are the only `lms` invocations that may change anything.
+# `lms` grows subcommands between releases (`get`, `import`, `runtime update`),
+# and none of them belongs to a wrapper whose contract is residency plus the
+# REST server. There is no `daemon` entry: no kill path, no restart (the
+# no-kill rule is a property of this class, not of its callers' discipline).
+MUTATING = {("load",), ("unload",), ("server", "start"), ("server", "stop")}
+
+SERVER_OWNERSHIPS = {"auto", "never"}
+
+# Every flag this module puts on a mutating command line, verified against
+# `lms load --help`, `lms unload --help` and `lms server start --help`
+# (LM Studio 0.4.32+3, lms 8099d2a). A golden test re-checks them against an
+# installed CLI, so a flag rename breaks CI instead of a production load.
+EMITTED_FLAGS = {
+    ("load",): ("--identifier", "--ttl", "-c", "--gpu", "--parallel", "-y"),
+    ("unload",): (),
+    ("server", "start"): ("--port",),
+    ("server", "stop"): (),
+}
+
+
+def _positive_int(value, key: str) -> str:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a whole number, got {value!r}") from None
+    if number < 1:
+        raise ValueError(f"{key} must be >= 1, got {number}")
+    return str(number)
+
+
+def _name(value, what: str) -> str:
+    """A non-empty command-line name, or LmsError. `None` is not a name."""
+    text = "" if value is None else str(value).strip()
+    if not text:
+        raise LmsError(f"refusing to run with an empty {what}")
+    return text
+
+
+def _ttl_arg(seconds) -> str:
+    try:
+        number = int(seconds)
+    except (TypeError, ValueError):
+        raise ValueError(f"ttl must be a whole number of seconds, got {seconds!r}") from None
+    if number < 1:
+        raise ValueError(
+            "ttl must be >= 1 second: with no --ttl the model never unloads and "
+            "pins VRAM until LM Studio itself restarts (docs/LMSTUDIO.md, Sleep)")
+    return str(number)
+
+
+def _gpu_arg(value) -> str:
+    """`lms load --gpu` takes "off", "max" or a number between 0 and 1."""
+    text = str(value).strip().lower()
+    if text in ("off", "max"):
+        return text
+    try:
+        ratio = float(text)
+    except ValueError:
+        raise ValueError('load.gpu must be "off", "max" or a number between 0 and '
+                         f"1, got {value!r}") from None
+    if not 0.0 <= ratio <= 1.0:
+        raise ValueError(f"load.gpu must be between 0 and 1, got {value!r}")
+    return f"{ratio:g}"
+
+
+class LmStudioDriver:
+    """Changes LM Studio's state, in four ways only.
+
+    Start the REST server, stop it if this process started it, load a model with
+    a TTL, unload an identifier of ours. Admission -- routing rules, the
+    architecture scan, one-model-one-owner -- happens *before* the call, because
+    `lms load` on a 22 GiB model takes minutes and a wrapper should never
+    discover at load time what check-config could have said.
+
+    `client` stays injected rather than inherited: observation must remain
+    incapable of mutation even inside this class.
+    """
+
+    def __init__(self, rt: LmsRuntime, client: LmsClient | None = None,
+                 argv: list[str] | None = None, sleep=time.sleep,
+                 poll_s: float = 2.0):
+        self.rt = rt
+        self.client = client if client is not None else LmsClient(rt, argv=argv)
+        self.argv = list(argv) if argv is not None else [rt.bin]
+        self.sleep = sleep
+        self.poll_s = poll_s
+        # The REST server is runtime-wide, not per-backend, so ownership is one
+        # flag for the process. What we did not start, we do not stop.
+        self.server_started_by_us = False
+        # Reentrant: ensure_resident holds it across the whole read-decide-act
+        # sequence, then calls load()/unload(), which take it again. One
+        # mutation story at a time -- two threads switching the same identifier
+        # is how a wrapper ends up unloading a model it is still loading.
+        self._lock = threading.RLock()
+
+    # -- subprocess ---------------------------------------------------------
+    def _exec(self, subcommand: tuple[str, ...], *flags: str,
+              timeout_s: float | None = None) -> str:
+        sub = tuple(subcommand)
+        if sub not in MUTATING:
+            allowed = sorted(" ".join(s) for s in MUTATING)
+            raise LmsError(
+                f"refusing to run `lms {' '.join(sub)}`: not in the driver's "
+                f"allowlist {allowed} (docs/LMSTUDIO.md, Driver seam)")
+        cmd = [*self.argv, *sub, *flags]
+        # No --json: unlike the status commands these do not document it
+        # (`lms load --help`, 0.4.32+3), so success is the exit code and the
+        # text is kept only for the error message.
+        limit = self.rt.timeout_s if timeout_s is None else float(timeout_s)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=limit)
+        except FileNotFoundError:
+            raise LmsError(f"lms binary not found: {self.argv[0]} "
+                           "(set runtime.lmstudio.bin)") from None
+        except OSError as e:
+            raise LmsError(f"cannot run {self.argv[0]}: {e}") from None
+        except subprocess.TimeoutExpired:
+            raise LmsError(f"lms {' '.join(sub)} timed out after {limit}s") from None
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise LmsError(f"lms {' '.join(sub)} failed rc={proc.returncode}: "
+                           f"{detail[:300]}")
+        return (proc.stdout or "").strip()
+
+    # -- the REST server ----------------------------------------------------
+    def server_up(self) -> str:
+        """Start LM Studio's REST server if it is down. Idempotent.
+
+        Returns "running" (it already was) or "started". The supervisor is asked
+        first and a stopped one is fatal: `lms server start` would have nothing
+        to talk to, and starting LM Studio's supervisor is not this wrapper's
+        job (docs/LMSTUDIO.md, Supervisor modes).
+        """
+        sup = self.client.daemon_status()
+        if sup.get("status") != "running":
+            raise LmsError(
+                "supervisor not running: `lms server start` would have nothing to "
+                "talk to. Start it (`lms daemon up`, or open the app); the "
+                "wrapper never starts the supervisor itself")
+        mode = _supervisor_mode(sup)
+        wants_daemon = self.rt.require_is_daemon or self.rt.supervisor == "llmster"
+        if wants_daemon and mode != "llmster":
+            raise LmsError(
+                "supervisor mode mismatch (expected llmster, desktop app is "
+                "hosting); install llmster or set require_is_daemon = false")
+        if (self.client.server_status() or {}).get("running"):
+            return "running"
+        self._exec(("server", "start"), "--port", str(self.rt.server_port))
+        self.server_started_by_us = True
+        return "started"
+
+    def server_down(self) -> bool:
+        """Stop the REST server, but only if this process started it.
+
+        The desktop app or a colleague's session may be using the same server:
+        stopping what we did not start is how a wrapper becomes the reason
+        someone else's tooling broke.
+        """
+        if not self.server_started_by_us:
+            return False
+        self._exec(("server", "stop"))
+        self.server_started_by_us = False
+        return True
+
+    # -- residency ----------------------------------------------------------
+    def assert_jit(self) -> None:
+        """Refuse to act while JIT loading is on.
+
+        Re-read every time: the desktop app can flip it while this process runs,
+        and with JIT on any client request loads a model the wrapper never asked
+        for -- which would make every rule in this module advisory.
+        """
+        if self.rt.jit != "require_off":
+            return
+        if self.client.server_settings().get("justInTimeModelLoading") is True:
+            raise LmsError(
+                "LM Studio just-in-time model loading is enabled: any client "
+                "request would load a model the wrapper did not ask for. Turn it "
+                'off in Server Settings, or set jit = "allow" if you mean it')
+
+    def row_for(self, identifier: str, rows: list[dict] | None = None) -> dict | None:
+        """Our own `lms ps` row, or None. `ps` is the only truth about residency."""
+        rows = self.client.ps() if rows is None else rows
+        return next((r for r in rows if r.get("identifier") == identifier), None)
+
+    def load(self, model_key: str, identifier: str, ttl_s=None, context_length=None,
+             gpu=None, parallel=None, timeout_s=None) -> str:
+        """`lms load <key> --identifier <id> --ttl <s> -c <ctx> --gpu.. --parallel.. -y`.
+
+        `-y` is deliberate: without it a model key matching two variants makes
+        the CLI prompt, and a prompt inside a service is a hang.
+        """
+        self.assert_jit()
+        key = _name(model_key, "model_key")
+        ident = _name(identifier, "identifier: without it two instances of one "
+                                  "model are indistinguishable, and unload becomes "
+                                  "guesswork")
+        flags: list[str] = []
+        try:
+            if context_length is not None:
+                flags += ["-c", _positive_int(context_length, "load.context_length")]
+            if gpu is not None:
+                flags += ["--gpu", _gpu_arg(gpu)]
+            if parallel is not None:
+                flags += ["--parallel", _positive_int(parallel, "load.parallel")]
+            if ttl_s is not None:
+                flags += ["--ttl", _ttl_arg(ttl_s)]
+        except ValueError as e:
+            # Config parsing raises ValueError; everything this class reports to
+            # a caller is LmsError, so a bad value becomes a 502 with a reason.
+            raise LmsError(f"cannot load {key!r} as {ident!r}: {e}") from None
+        flags += ["--identifier", ident, "-y"]
+        with self._lock:
+            return self._exec(("load",), key, *flags, timeout_s=timeout_s)
+
+    def unload(self, identifier: str, timeout_s=None) -> str:
+        """`lms unload <identifier>` -- never `--all`, never an unnamed unload.
+
+        `lms unload` with no argument prompts interactively, and `--all` would
+        evict models other backends or the GUI are using. The wrapper owns its
+        identifiers; those are the only ones it touches.
+        """
+        ident = _name(identifier, "identifier: `lms unload` with no argument "
+                                  "prompts, and --all would evict models this "
+                                  "wrapper does not own")
+        with self._lock:
+            return self._exec(("unload",), ident, timeout_s=timeout_s)
+
+    def drain(self, identifier: str, timeout_s: float = 30.0, in_flight=None,
+              poll_s: float = 0.5) -> bool:
+        """True when the identifier is idle with nothing queued, or already gone.
+
+        False means the window expired, and the caller then refuses the unload
+        rather than cutting a generation short: drain, then stop -- never kill.
+        `in_flight` is the wrapper's own counter, injected as a callable because
+        request accounting is not this class's business.
+        """
+        deadline = time.time() + timeout_s
+        while True:
+            row = self.row_for(identifier)
+            if row is None:
+                return True
+            queued = row.get("queued") or 0
+            ours = in_flight() if callable(in_flight) else (in_flight or 0)
+            if row.get("status") in (None, "idle") and not queued and not ours:
+                return True
+            if time.time() >= deadline:
+                return False
+            self.sleep(poll_s)
+
+    def ensure_resident(self, identifier: str, model_key: str, *, ours=(),
+                        ttl_s=None, context_length=None, gpu=None, parallel=None,
+                        allow_foreign=False, timeout_s=None) -> dict:
+        """Make `model_key` the model loaded under `identifier`. Idempotent.
+
+        The never-two rules, cheapest first: already resident and correct -> do
+        nothing; ours but a different key -> unload before loading, always;
+        somebody else's model resident -> refuse unless `allow_foreign`, because
+        a second model on one GPU is an out-of-memory crash waiting to happen,
+        not a scheduling detail. Everything below the first line happens under
+        the driver's lock: two concurrent requests that both found the
+        identifier unloaded must not both reach `lms load`, and one must not
+        unload while the other is loading. Returns {"action", "row"}.
+        """
+        with self._lock:
+            self.assert_jit()
+            rows = self.client.ps()
+            row = self.row_for(identifier, rows)
+            if row is not None and row.get("modelKey") == model_key:
+                return {"action": "kept", "row": row}
+            mine = set(ours) | {identifier}
+            foreign = [r for r in rows if r.get("identifier") not in mine]
+            if foreign and not allow_foreign:
+                who = ", ".join(f"{r.get('modelKey')!r} as {r.get('identifier')!r}"
+                                for r in foreign)
+                raise LmsError(
+                    f"cannot load {model_key!r} for {identifier!r}: LM Studio "
+                    "already has "
+                    f"{who}, which this wrapper did not start. Unload it in LM "
+                    "Studio, or set allow_foreign_resident = true on the backend "
+                    "if the card has room for both")
+            if row is not None:                    # ours, wrong key: never two
+                self.unload(identifier, timeout_s=timeout_s)
+            self.load(model_key, identifier, ttl_s=ttl_s,
+                      context_length=context_length, gpu=gpu, parallel=parallel,
+                      timeout_s=timeout_s)
+            wait_s = self.rt.timeout_s if timeout_s is None else float(timeout_s)
+            deadline = time.time() + wait_s
+            while True:
+                row = self.row_for(identifier)
+                if row is not None and row.get("modelKey") == model_key:
+                    return {"action": "loaded", "row": row}
+                if time.time() >= deadline:
+                    break
+                self.sleep(min(self.poll_s, max(0.0, deadline - time.time())))
+            raise LmsError(
+                f"lms load {model_key!r} returned without {identifier!r} appearing "
+                "in `lms ps` within "
+                f"{wait_s:.0f}s: LM Studio refused it or is still loading it")
+
+    def unload_if_ours(self, identifier: str, drain_timeout_s: float = 30.0,
+                       in_flight=None) -> str:
+        """Drain then unload our own identifier: unloaded | busy | absent."""
+        if self.row_for(identifier) is None:
+            return "absent"
+        if not self.drain(identifier, drain_timeout_s, in_flight):
+            return "busy"
+        self.unload(identifier)
+        return "unloaded"
 
 
 _DEVICE_PATTERNS = (("cuda13", "cuda13"), ("cuda12", "cuda12"), ("cuda11", "cuda11"),
@@ -448,10 +781,10 @@ def observe(rt: LmsRuntime, client: LmsClient) -> Observation:
 
 # --- views -----------------------------------------------------------------
 
-def _age_s(epoch_ms) -> float | None:
+def age_s(epoch_ms) -> float | None:
+    """Seconds since an LM Studio epoch-ms timestamp, or None if absent."""
     if not isinstance(epoch_ms, (int, float)):
         return None
-    import time
     return round(max(0.0, time.time() - epoch_ms / 1000.0), 1)
 
 
@@ -480,7 +813,7 @@ def models_view(cfg: Config, obs: Observation | None) -> dict:
                     queued=rec.get("queued"),
                     context_length=rec.get("contextLength"),
                     ttl_ms=rec.get("ttlMs"),
-                    last_used_age_s=_age_s(rec.get("lastUsedTime")),
+                    last_used_age_s=age_s(rec.get("lastUsedTime")),
                     engine=rec.get("engine"),
                     engine_config_file=rec.get("engineConfigFileEnabled"))
             elif rec:
@@ -519,8 +852,14 @@ def models_view(cfg: Config, obs: Observation | None) -> dict:
     return out
 
 
-def runtime_view(cfg: Config, obs: Observation | None) -> dict:
-    """Supervisor, engine and server truth -- the control plane read-out."""
+def runtime_view(cfg: Config, obs: Observation | None,
+                 driver: LmStudioDriver | None = None) -> dict:
+    """Supervisor, engine and server truth -- the control plane read-out.
+
+    `driver` is optional because the readout must work when the wrapper is only
+    observing: it then reports the ownership policy without claiming any
+    process-level state.
+    """
     rt = cfg.lmstudio
     if rt is None:
         return {"configured": False,
@@ -535,9 +874,15 @@ def runtime_view(cfg: Config, obs: Observation | None) -> dict:
                    "cuda_family": rt.cuda_family, "engine_drift": rt.engine_drift,
                    "loadable_archs": rt.loadable_archs,
                    "excluded_archs": rt.excluded_archs,
-                   "context_length": rt.load.context_length},
+                   "server_ownership": rt.server_ownership,
+                   "context_length": rt.load.context_length,
+                   "gpu": rt.load.gpu, "parallel": rt.load.parallel},
         "backends": [b.name for b in cfg.backends if b.kind == "lmstudio"],
     }
+    if driver is not None:
+        # The distinction the operator needs when the server is behaving oddly:
+        # is this wrapper the reason it is up?
+        view["driver"] = {"server_started_by_us": driver.server_started_by_us}
     if obs is None:
         view["observed"] = False
         return view
@@ -877,9 +1222,16 @@ def validate(cfg: Config, obs: Observation | None = None) -> tuple[list[str], li
             warnings.append("cannot read http-server-config.json: the JIT "
                             "policy could not be verified")
         if obs.server and obs.server.get("running") is False:
-            warnings.append("LM Studio's REST server is stopped; requests to an "
-                            "lmstudio backend fail until it is started (this "
-                            "build does not start it)")
+            if rt.server_ownership == "auto":
+                warnings.append(
+                    "LM Studio's REST server is stopped; the wrapper will start it "
+                    f"with `lms server start --port {rt.server_port}` on the first "
+                    "request, which pays that start latency")
+            else:
+                warnings.append(
+                    "LM Studio's REST server is stopped and server_ownership = "
+                    '"never" leaves it to the operator; requests to an lmstudio '
+                    "backend will fail with 502")
         policy_ok = _supervisor_policy_ok(rt, obs)
         if policy_ok is False:
             errors.append(
@@ -974,6 +1326,14 @@ def route_refusal(rt: LmsRuntime, backend: Backend, model: str,
     if meta is None:
         return (f"model {model!r} is not in LM Studio's model store; LM Studio can "
                 "only serve what it has downloaded")
+    max_ctx = meta.get("maxContextLength")
+    if isinstance(max_ctx, int) and max_ctx and rt.load.context_length > max_ctx:
+        # The same rule check-config refuses at startup: a model downloaded after
+        # the wrapper started must not quietly be loaded at a context the check
+        # would have rejected.
+        return (f"runtime.lmstudio.load.context_length = {rt.load.context_length} "
+                f"exceeds {model!r}'s maxContextLength {max_ctx}; lower it or "
+                "route the model to a backend that can honour it")
     reason = _arch_refusal_reason(rt, obs, str(meta.get("architecture") or ""),
                                   cache if cache is not None else {})
     if reason is None:

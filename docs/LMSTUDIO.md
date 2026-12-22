@@ -42,20 +42,40 @@ state()        re-read cheaply, authoritative
 ```
 
 `ServiceDriver` (`sc.exe`) and `CommandDriver` (`Popen`/`terminate`) are
-unchanged. `LmStudioDriver` shells out to `lms.exe` and parses its JSON.
-Everything above the driver -- in-flight accounting, the reaper, metrics
-tails, `/b/<name>/` routing, `default = true`, `check-config` -- is untouched.
-`kind` is inferred (`service_name` -> service, `command` -> command), so
-existing configs behave identically, and no `[runtime.lmstudio]` section means
-the feature is off.
+unchanged. `LmStudioDriver` shells out to `lms.exe`; `LmsClient` stays read-only
+and is *injected* into it, so observation cannot mutate anything even from
+inside the driver. Everything above the driver -- in-flight accounting, the
+reaper, metrics tails, `/b/<name>/` routing, `default = true`, `check-config` --
+is untouched. `kind` is inferred (`service_name` -> service, `command` ->
+command), so existing configs behave identically, and no `[runtime.lmstudio]`
+section means the feature is off.
+
+What ships is four subcommands, enforced by an allowlist rather than a
+convention (`MUTATING` in `local_ai_wrap/lmstudio.py`):
+
+| Call | Command | Notes |
+| --- | --- | --- |
+| `server_up()` | `lms server start --port <server_port>` | refuses if the supervisor is down; returns `running` when it was already up |
+| `server_down()` | `lms server stop` | only when this process started it |
+| `load()` | `lms load <key> -c <ctx> --gpu <g> --parallel <n> --ttl <s> --identifier <id> -y` | unset gpu/parallel omit the flag; `--ttl` >= 1 or the call is refused |
+| `unload()` | `lms unload <identifier>` | never `--all`, never an unnamed unload |
+
+Two verified details shape it. `lms` has no global `--json` -- only
+`ls`/`ps`/`daemon status`/`server status` take it -- so the driver judges a
+mutating call by its exit code and keeps the text only for the error message.
+And `-y` is not courtesy: without it a model key matching two variants makes the
+CLI prompt, and a prompt inside a service is a hang.
 
 `LmStudioDriver` has **no kill path**. A wedged daemon is reported, not
 killed; restarting it is an operator action unless `allow_daemon_restart =
-true` and the supervisor is `llmster`.
+true` and the supervisor is `llmster` (a key this build still refuses).
 
 ## Config contract
 
-`default` column is the proposed starting point; every row is configurable.
+`default` column is the proposed starting point; every row is configurable. A
+key is accepted only when this build reads it: the ones marked *not yet* are
+refused at `check-config` with a message naming the phase, so a config copied
+from this page cannot silently do nothing.
 
 ```toml
 [runtime.lmstudio]
@@ -64,12 +84,13 @@ home                = "C:/Users/<user>/.lmstudio"
 supervisor          = "auto"        # auto | external | llmster
 require_is_daemon   = false         # true => refuse a GUI-hosted supervisor
 server_port         = 1234
+server_ownership    = "auto"        # auto | never: does the wrapper start the REST server?
 jit                 = "require_off" # require_off | allow
 engine              = "latest-cuda" # or exact "llama.cpp-win-x86_64-nvidia-cuda13-avx2@2.89.0"
 cuda_family         = "auto"        # auto | 13 | 12 | 11 | cpu | vulkan
 engine_drift        = "reload"      # reload | refuse | ignore
-vram_budget_mib     = 7680
-allow_daemon_restart = false
+vram_budget_mib     = 7680          # not yet: phase 4
+allow_daemon_restart = false        # not yet: no restart path exists
 
 [[backends]]
 kind           = "lmstudio"
@@ -80,42 +101,65 @@ models         = ["qwen3-vl-8b-instruct", "qwen3-4b-instruct-2507"]
 resident       = "auto"             # auto = last requested, LRU of one
 idle_timeout_s = 900                # becomes --ttl
 start_timeout_s = 180               # measured 3.27 s for 2.33 GiB; a 35B needs minutes
-drain_timeout_s = 30
-group          = "gpu0"             # exclusivity domain, shared with service backends
-exclusive      = true
+drain_timeout_s = 30                # how long ensure_down waits for a generation
+group          = "gpu0"             # not yet: phase 4 (admission across backends)
+exclusive      = true               # not yet: phase 4
 identifier     = "wrap-lmstudio"    # default wrap-<name>
 server_idle_timeout_s = 1800        # 0 = keep the server up
+allow_foreign_resident = false      # true = load anyway with someone else's model resident
 
 [runtime.lmstudio.load]              # 1:1 with verified `lms load` flags
 context_length = 8192
-gpu            = "max"               # off | max | 0..1
-parallel       = 1
-speculative    = "off"               # off | mtp | simple (+ draft model)
+gpu            = "max"               # off | max | 0..1; unset = LM Studio decides
+parallel       = 1                   # unset = LM Studio decides
+speculative    = "off"               # not yet: off | mtp | simple (+ draft model)
 ```
+
+`server_ownership = "never"` is phase 1's behaviour: the wrapper checks the
+server and fails with a named reason instead of starting it. It is the right
+setting whenever the desktop app or a colleague's session may be using the same
+server, since what the wrapper did not start it will not stop either.
+
+`allow_foreign_resident` is per-backend on purpose: the refusal it overrides is
+about one card's memory, and the model already loaded may be someone else's
+work. The error message names both the model and the identifier it found.
 
 ## Reconcile loop
 
+What a request runs through, in this order -- cheapest check first, because a
+load is the expensive thing at the end of it:
+
 ```
+route:    admission from the cached snapshot      # 503 in ms if this engine cannot run it
 ensure_up():
     observe  = lms daemon status --json          # {status, pid, isDaemon, version}
     assert supervisor mode against observe       # fail closed, name the mismatch
-    assert jit off                               # http-server-config.json
-    resolve_engine_policy()                      # select if drift, per engine_drift
-    if lms server status != running: lms server start -p <port>
+    if lms server status != running: lms server start --port <server_port>   # only if we own it
+    wait for health_path, bounded by start_timeout_s
+ensure_resident():
+    assert jit off                               # re-read: the app can flip it at any time
     actual = lms ps --json                       # the only truth about residency
-    if desired not in actual:
-        if any other instance in this group: drain_and_unload(it)   # exclusive
-        estimate = lms load <key> --estimate-only
-        if estimate.gpu_bytes > budget: refuse, naming numbers       # never thrash
-        lms load <key> -c.. --gpu.. --parallel.. --ttl.. --identifier.. -y
+    if ours and correct: done                    # a warm model is never touched
+    if someone else's model is resident: refuse  # unless allow_foreign_resident
+    if ours and wrong key: lms unload <identifier>       # always unload before switching
+    lms load <key> -c.. --gpu.. --parallel.. --ttl.. --identifier.. -y
     wait for identifier in lms ps --json, bounded by start_timeout_s
 ```
+
+Admission comes first on purpose: refusing a model this engine cannot run costs
+milliseconds, while discovering it during a 22 GiB load costs minutes and a
+crash. `lms load` returning success without the identifier appearing in
+`lms ps` is treated as a failure, not as luck.
+
+Not in the loop yet, by design: `resolve_engine_policy()` (phase 3) and the
+`--estimate-only` pre-flight against `vram_budget_mib` (phase 4), both of which
+belong between the JIT assertion and the load.
 
 `ensure_down()`: wait until `queued == 0 && status == "idle"` and the wrapper
 has no in-flight request (bounded by `drain_timeout_s`), then
 `lms unload <identifier>`. If the drain window expires, refuse and log --
-never kill. Then, if `server_idle_timeout_s` elapsed with nothing resident,
-`lms server stop`.
+never kill. Then, if `server_idle_timeout_s` elapsed with nothing resident and
+the wrapper started the server, `lms server stop`.
 
 ## Never two models/engines
 
@@ -123,14 +167,15 @@ Three distinct sources, three rules:
 
 | Source | Rule |
 | --- | --- |
-| LM Studio JIT loading (any client request loads a model) | `jit = "require_off"`. Verified consequence: with JIT off, `/v1/models` lists only resident models, so passthrough stops advertising unloaded models |
-| Switching models while another is resident | one `resident` per lmstudio backend; `lms unload --all` for the group before loading a different key |
-| Two backends sharing the GPU (LM Studio vs PolyStrata `:8080` vs Strata `:8081`) | `group` admission -- at most one resident member per group, tracked by the wrapper, because neither product knows the other exists |
+| LM Studio JIT loading (any client request loads a model) | `jit = "require_off"`, asserted again inside the driver on every load. Verified consequence: with JIT off, `/v1/models` lists only resident models, so passthrough stops advertising unloaded models |
+| Switching models while another is resident | one `identifier` per lmstudio backend, `lms unload <identifier>` before loading a different key. `lms unload --all` is refused rather than used: it would evict models the GUI or another backend loaded |
+| Two backends sharing the GPU (LM Studio vs PolyStrata `:8080` vs Strata `:8081`) | phase 4's `group` admission. Until then a foreign resident model -- another wrapper backend's or the GUI's -- is refused, so the failure is a named 502 instead of an out-of-memory crash |
 
 Supporting guarantees: per-backend single-flight load (existing lock), a fixed
 `--identifier` so identifier-level duplicates cannot exist, concurrency via
-`--parallel` rather than a second instance, and an `--estimate-only` pre-flight
-(verified: `Estimated GPU Memory: 3.34 GiB`) against `vram_budget_mib`.
+`--parallel` rather than a second instance, and -- once phase 4 adds it -- an
+`--estimate-only` pre-flight (verified: `Estimated GPU Memory: 3.34 GiB`)
+against `vram_budget_mib`.
 
 `exclusive = false` is the opt-out for cards with room to spare or CPU/Vulkan
 packs, at which point residency is bounded by the VRAM budget instead of
@@ -142,13 +187,21 @@ Deliberately two-layer, one primary:
 
 1. **Primary -- LM Studio's evictor.** `--ttl <idle_timeout_s>` at load,
    echoed back as `ttlMs`. It drains correctly and survives a wrapper crash:
-   if this process dies, models still sleep.
+   if this process dies, models still sleep. A load with no TTL is refused
+   rather than emitted, because `lms load` without `--ttl` never unloads and
+   pins VRAM until LM Studio itself restarts; `idle_timeout_s = 0` is the
+   explicit opt-out, and it drops the flag.
 2. **Backstop -- the existing reaper.** Each `reaper_interval_s` read
-   `lms ps --json`; unload when `lastUsedTime` is stale and nothing is
-   in flight. This is not decorative: a model loaded by hand via `lms load`
-   **without** `--ttl` never unloads, so an operator-load or a mis-set TTL
-   would otherwise pin VRAM indefinitely. Every stop is logged as an
-   `idle_stop` event with its reason (`ttl`, `reaper`, `switch`, `manual`).
+   `lms ps --json`; unload when `lastUsedTime` *and* the wrapper's own activity
+   are both older than `idle_timeout_s`, with nothing in flight. Requiring both
+   clocks is what stops it unloading a model a request is between admission and
+   proxying, when `in_flight` is still 0. This layer is not decorative: a TTL
+   can be mis-set, and a request that died mid-generation leaves a row that LM
+   Studio's clock may not evict the way the operator expects. It unloads only
+   the wrapper's own identifiers -- a model the operator loaded by hand stays
+   LM Studio's, exactly like the REST server. Every stop is logged as an
+   `idle_stop` event with its reason (`ttl`, `reaper`, `switch`, `manual`) and
+   its outcome.
 
 The record the reconciler consumes, from a real load:
 
@@ -358,16 +411,30 @@ updater, and everything the wrapper needs already works against `external`.
 
 ## Failure semantics
 
-Today (phase 1): 502 naming the stage when LM Studio's REST server does not
-answer `health_path`, 503 with the routing reason when a model cannot run on
-this engine, 501 when asked to start or stop a backend whose lifecycle belongs
-to LM Studio. Never a hang, matching the existing backends.
+Today (phases 1 and 2): 502 naming the stage when the REST server cannot be
+made to answer `health_path`, 503 with the routing reason when a model cannot
+run on this engine, 501 when asked to start or stop a backend whose lifecycle
+belongs to LM Studio. Never a hang, matching the existing backends.
 
-Phase 2 adds the rest of the vocabulary, bounded by `start_timeout_s`:
+The reasons the driver can produce, each bounded by `start_timeout_s`:
 `supervisor not running`, `supervisor mode mismatch (expected llmster, desktop
-app is hosting)`, `jit loading enabled`, `engine pack missing <name>@<ver>`,
-`guardrail refused load`, `vram budget exceeded (need X, budget Y)`,
-`unload drain timeout`.
+app is hosting)`, `just-in-time model loading is enabled`, `lms <cmd> failed
+rc=N: <stderr>`, `lms <cmd> timed out after Ns`, `lms load ... returned without
+<identifier> appearing in lms ps`, and the foreign-resident refusal naming the
+model and identifier it found. `unload drain timeout` is not an error: it is
+the `busy` outcome of a refused unload, logged rather than raised, because
+cutting a generation short would be worse than waiting for the next tick.
+
+Still to arrive: `engine pack missing <name>@<ver>` in the load path (phase 3)
+and `guardrail refused load` / `vram budget exceeded (need X, budget Y)`
+(phase 4).
+
+Every action the driver takes is written to the metrics log so an operator can
+reconstruct a night from the file alone: `resident` (`action`: `loaded`),
+`idle_stop` (`reason`: `reaper`, `outcome`: `unloaded`/`busy`/`absent`,
+`idle_for_s`), `server_stop` (`reason`: `idle`), `server_stop_failed`
+(`error`). `/wrap/runtime` echoes `driver.server_started_by_us`, which is the
+question to ask first when the server is behaving oddly.
 
 ## Phasing
 
@@ -376,16 +443,23 @@ app is hosting)`, `jit loading enabled`, `engine pack missing <name>@<ver>`,
    (static always, live when `lms` exists), request-time admission. Nothing in
    this phase can change LM Studio's state; the client refuses mutating
    commands by allowlist, not by convention.
-2. **LmStudioDriver.** ensure_up/down, JIT assertion, exclusivity within its
-   own backends, TTL + reaper sleep, server ownership. Plus the two store rules
-   this phase only documents: a `modelKey` whose identifier ends in `.gguf` is
-   a projector or fragment and is not routable, and a `path` that resolves to
-   no bytes is reported as *unverifiable* (a hub/virtual entry) rather than
-   *missing*.
+2. **LmStudioDriver. Done.** `server_up`/`server_down` with ownership tracked,
+   `load`/`unload` on the verified vectors, the JIT assertion inside the driver,
+   exclusivity over its own identifiers (a foreign resident is refused, not
+   evicted), TTL as primary with the reaper as backstop, and `lms server stop`
+   only for a server this process started. Request order is admission ->
+   server -> residency, so a doomed model is refused before anything expensive
+   starts.
+   Two store rules from this phase's list are still documentation only: a
+   `modelKey` whose identifier ends in `.gguf` is a projector or fragment and
+   should not be routable, and a `path` that resolves to no bytes should be
+   reported as *unverifiable* (a hub/virtual entry) rather than *missing*.
 3. **Engine policy** with drift modes and reload-on-engine-change.
 4. **Cross-backend admission groups** (LM Studio vs PolyStrata vs Strata on one
    GPU) plus `--estimate-only` pre-flight against `vram_budget_mib`.
-5. **Hardening.** A golden test parsing `lms load --help`, so a CLI rename
+5. **Hardening.** Mostly landed with phase 2: a golden test parses
+   `lms load --help`, `lms unload --help` and `lms server start --help` and
+   checks every flag this module emits against the installed CLI, so a rename
    breaks CI instead of production (the CLI moved `f2451dc` -> `8099d2a` during
    this work). The fake `lms` stub the driver needs already exists: every test
    here runs without LM Studio installed.

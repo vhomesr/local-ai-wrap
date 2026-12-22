@@ -41,7 +41,8 @@ models = ["strata-qwen4"]
 # A third kind of backend, for an engine whose lifecycle belongs to somebody
 # else's supervisor. The wrapper owns which model is resident and when it
 # sleeps; LM Studio owns the daemon, the engine packs and its own settings.
-# Phase 1 observes and validates only: it loads, unloads and starts nothing.
+# It reaches LM Studio through four `lms` subcommands and nothing else:
+# server start/stop, load, unload. No kill path, no engine control.
 #
 # BEGIN LMSTUDIO EXAMPLE
 # [runtime.lmstudio]
@@ -50,6 +51,7 @@ models = ["strata-qwen4"]
 # supervisor        = "auto"     # auto | external | llmster
 # require_is_daemon = false      # true => refuse a supervisor hosted by the GUI
 # server_port       = 1234
+# server_ownership  = "auto"     # "never" = the operator starts the REST server
 # jit               = "require_off"  # a client request must not be able to load
 # engine            = "latest-cuda"  # or "llama.cpp-win-x86_64-nvidia-cuda13-avx2"
 # cuda_family       = "auto"     # auto | cpu | vulkan | 11 | 12 | 13
@@ -65,6 +67,11 @@ models = ["strata-qwen4"]
 #
 # [runtime.lmstudio.load]
 # context_length = 8192
+# # gpu and parallel are left unset by default on purpose: absent from the
+# # command line, LM Studio places the model itself, which is the vendor's own
+# # automatic behaviour and survives a driver or GPU change.
+# # gpu = "max"                  # off | max | 0..1
+# # parallel = 1                 # concurrency instead of a second instance
 #
 # [[backends]]
 # kind = "lmstudio"
@@ -73,8 +80,14 @@ models = ["strata-qwen4"]
 # health_path = "/api/v0/models"     # LM Studio's REST API has no /health
 # models = ["qwen3-4b-instruct-2507"]
 # resident = "auto"                  # desired state: the last model requested
-# idle_timeout_s = 900               # becomes --ttl on load (phase 2)
+# idle_timeout_s = 900               # becomes --ttl on load
+# start_timeout_s = 180              # a 2 GiB model loads in ~3 s; a 35B needs minutes
+# drain_timeout_s = 30               # how long a switch waits for a generation to finish
 # identifier = "wrap-lmstudio"       # one identifier per backend, always
+# server_idle_timeout_s = 1800       # stop the REST server after this idle (0 = keep it)
+# # allow_foreign_resident = false   # true => load anyway with someone else's
+# # model resident. The default refuses: two models on one card is an
+# # out-of-memory crash, and the other model may be another tool's work.
 # END LMSTUDIO EXAMPLE
 #
 # Uncomment both halves together: a kind = "lmstudio" backend without a
