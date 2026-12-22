@@ -269,6 +269,17 @@ so the CLI cannot pin the exact pack a policy names. `lms runtime get` is not ru
 either -- it reaches the network. Both are named in messages as things an operator
 does.
 
+Deleted backends stay on disk. When the operator removes an engine, LM Studio
+writes `MARKED_FOR_DELETION` (a sentence with a timestamp) inside the directory,
+keeps the ~600 MB, and reaps it later; `lms runtime ls` hides such directories
+immediately. The scan skips them for the same reason the vendor does: a pack that
+exists but can never be selected is drift nobody can clear, and one that becomes
+"pack missing" whenever the garbage runs. On this box that was the difference
+between 25 directories and 23 selectable packs -- and the reason
+`installed_count` disagreed with the table until it was fixed. A golden test
+asserts the one direction that must always hold: every pack the vendor lists is
+one our scan can see.
+
 `engine_drift` is what the wrapper does with the gap, checked inside the driver
 before `lms load` is ever reached:
 

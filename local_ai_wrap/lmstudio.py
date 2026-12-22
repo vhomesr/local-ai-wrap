@@ -37,6 +37,10 @@ ENGINE_DRIFT_MODES = {"reload", "refuse", "ignore"}
 CUDA_FAMILIES = {"auto", "cpu", "vulkan", "11", "12", "13"}
 RESIDENT_AUTO = "auto"
 PACK_PREFIX = "llama.cpp-"
+# LM Studio writes this file inside a backend directory when the operator deletes
+# it, and reaps the directory later. `lms runtime ls` hides such packs; see
+# LmsClient.installed_engines.
+DELETION_MARKER = "MARKED_FOR_DELETION"
 GGUF_ARCH_KEY = "general.architecture"
 
 # Only these `lms` invocations may be spawned. Deliberately a whitelist of
@@ -321,7 +325,16 @@ class LmsClient:
 
     # -- file observations (no subprocess at all)
     def installed_engines(self) -> list[dict]:
-        """Engine packs on disk as <name>-<version> directories."""
+        """Engine packs on disk as <name>-<version> directories.
+
+        A directory holding `MARKED_FOR_DELETION` is not an installed pack: LM
+        Studio keeps the 600 MB on disk after the operator deletes a backend and
+        reaps it later, and `lms runtime ls` already hides such packs (measured:
+        two tombstoned `nvidia-cuda-avx2` packs are on disk but not in the
+        table). Counting them would let `best_engine` name a pack the vendor will
+        never select -- drift that no operator can clear, and one that resolves
+        itself into a *missing* pack whenever the garbage is collected.
+        """
         root = self.rt.packs_dir
         out: list[dict] = []
         if not root.is_dir():
@@ -331,6 +344,8 @@ class LmsClient:
                 continue
             m = re.match(r"(.+)-(\d+\.\d+\.\d+)$", d.name)
             if not m:
+                continue
+            if (d / DELETION_MARKER).exists():
                 continue
             out.append({"name": m.group(1), "version": m.group(2),
                         "device": _device_of(m.group(1)), "path": str(d)})

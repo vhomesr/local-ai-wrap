@@ -1793,6 +1793,34 @@ def test_a_resident_model_is_not_churned_without_a_reason(tmp_path):
     assert calls == []
 
 
+def test_a_pack_marked_for_deletion_is_not_a_candidate(tmp_path):
+    """LM Studio keeps a deleted backend's 600 MB on disk until it reaps it.
+
+    `lms runtime ls` hides those directories; a scan that counts them hands
+    `best_engine` a pack the vendor will never select -- drift no operator can
+    clear, which then turns into "pack missing" whenever the garbage is collected.
+    Measured on this box: 25 pack directories, 23 rows in the table.
+    """
+    home = make_home(tmp_path, packs=((PACK_CUDA12, "2.89.0"), (PACK_CUDA13, "2.89.0")),
+                     selected=(PACK_CUDA12, "2.89.0"))
+    client = lmstudio.LmsClient(lmstudio.LmsRuntime(
+        home=str(home), bin=str(home / "lms.exe")))
+    assert [e["name"] for e in client.installed_engines()] == [PACK_CUDA12, PACK_CUDA13]
+
+    victim = Path(client.installed_engines()[1]["path"])
+    (victim / lmstudio.DELETION_MARKER).write_text(
+        "This backend is marked for deletion on 12/22/2026, 11:49:39 AM.\n",
+        encoding="utf-8")
+
+    assert [e["name"] for e in client.installed_engines()] == [PACK_CUDA12]
+    # Invisible, not merely drifted: the family now reads as not installed at all,
+    # so a policy that wants it is refused with the list of what really exists.
+    state = engine_state(LmsRuntime(cuda_family="13"), client.installed_engines(),
+                         client.selected_engine())
+    assert state["ok"] is False and "no installed engine matches" in state["why"]
+    assert "cuda13" not in state["why"] and "cuda12" in state["why"]
+
+
 def test_the_two_engine_sources_disagreeing_is_reported_not_resolved(tmp_path):
     """The preferences file and `lms runtime ls` are different claims.
 
@@ -1833,6 +1861,23 @@ def test_every_command_this_module_names_exists_in_the_installed_cli():
         text = (proc.stdout + proc.stderr).lstrip()
         assert text.startswith(f"Usage: lms {' '.join(sub)}"), (
             f"`lms {' '.join(sub)}` does not exist, but our messages name it")
+
+
+@pytest.mark.skipif(not Path(lmstudio.LmsRuntime().bin).exists(),
+                    reason="LM Studio is not installed on this machine")
+def test_our_pack_inventory_never_offers_what_the_vendor_will_not_select():
+    """The directory scan and `lms runtime ls` must agree, in one direction.
+
+    Extra directories are allowed (LM Studio's own tombstones and in-flight
+    downloads are ours to ignore); a pack the vendor lists that we cannot see
+    would mean an engine a policy could name but `best_engine` would never offer.
+    """
+    client = lmstudio.LmsClient(lmstudio.LmsRuntime())
+    scanned = {(e["name"], e["version"]) for e in client.installed_engines()}
+    listed = {(r["name"], r["version"]) for r in client.runtime_ls()}
+    assert listed <= scanned, f"vendor lists packs our scan misses: {sorted(listed - scanned)}"
+    selected = next((r for r in client.runtime_ls() if r["selected"]), None)
+    assert (selected["name"], selected["version"]) in scanned       # loads with what we see
 
 
 @pytest.mark.skipif(not Path(lmstudio.LmsRuntime().bin).exists(),
