@@ -1,0 +1,1031 @@
+"""LM Studio discovery: a read-only `lms` client, merged views, validation.
+
+This is phase 1 of docs/LMSTUDIO.md: observe and validate, never act. Nothing
+here loads or unloads a model, starts or stops a server, or selects an engine.
+The only writes LM Studio ever sees from this module are the ones its own CLI
+performs while answering a status question.
+
+The read-only promise is enforced, not assumed: LmsClient._run refuses any
+subcommand outside READ_ONLY, so a future edit cannot turn a probe into a
+mutation by accident.
+
+Two verified properties shape the design:
+- lifecycle is daemon-side, so residency is read from `lms ps --json` and the
+  HTTP server is a separate resource with its own status;
+- `lms daemon status --json` reports `isDaemon`, which is what distinguishes a
+  headless llmster from the desktop app hosting the same service.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # annotations only: keeps this module free of an import cycle
+    from .app import Backend, Config
+
+# --- policy vocabularies ---------------------------------------------------
+
+SUPERVISORS = {"auto", "external", "llmster"}
+JIT_POLICIES = {"require_off", "allow"}
+ENGINE_DRIFT_MODES = {"reload", "refuse", "ignore"}
+CUDA_FAMILIES = {"auto", "cpu", "vulkan", "11", "12", "13"}
+RESIDENT_AUTO = "auto"
+PACK_PREFIX = "llama.cpp-"
+GGUF_ARCH_KEY = "general.architecture"
+
+# Only these `lms` invocations may be spawned. Deliberately a whitelist of
+# tuples rather than a denylist of verbs: `lms` grows subcommands between
+# releases and a denylist would fail open.
+READ_ONLY = {("ls",), ("ps",), ("daemon", "status"), ("server", "status")}
+
+# Keys the design contract (docs/LMSTUDIO.md) names but phase 1 does not read.
+# load_config refuses them with a message naming the phase, so a config copied
+# out of the design doc fails at check-config instead of quietly doing nothing.
+FUTURE_RUNTIME_KEYS = {"vram_budget_mib", "allow_daemon_restart", "estimate"}
+FUTURE_LOAD_KEYS = {"gpu", "parallel", "speculative"}
+
+
+class LmsError(RuntimeError):
+    """Any failure talking to LM Studio. Callers turn this into data, never a 500."""
+
+
+# --- configuration ---------------------------------------------------------
+
+@dataclass
+class LmsLoad:
+    """Load parameters validated now and applied by phase 2."""
+    context_length: int = 8192
+
+
+@dataclass
+class LmsRuntime:
+    """The [runtime.lmstudio] table: one per machine, the shared supervisor."""
+    bin: str = str(Path.home() / ".lmstudio" / "bin" / "lms.exe")
+    home: str = str(Path.home() / ".lmstudio")
+    supervisor: str = "auto"            # auto | external | llmster
+    require_is_daemon: bool = False
+    server_port: int = 1234
+    jit: str = "require_off"            # require_off | allow
+    engine: str = "latest-cuda"         # or "llama.cpp-...-avx2", or "...@2.89.0"
+    cuda_family: str = "auto"           # auto | cpu | vulkan | 11 | 12 | 13
+    engine_drift: str = "reload"        # reload | refuse | ignore
+    timeout_s: float = 20.0
+    loadable_archs: list[str] = field(default_factory=list)
+    excluded_archs: list[str] = field(default_factory=list)
+    model_roots: list[str] = field(default_factory=list)
+    load: LmsLoad = field(default_factory=LmsLoad)
+
+    # Paths that are read, never written.
+    @property
+    def packs_dir(self) -> Path:
+        return Path(self.home) / "extensions" / "backends"
+
+    @property
+    def internal_dir(self) -> Path:
+        return Path(self.home) / ".internal"
+
+    @property
+    def llmster_location(self) -> Path:
+        return self.internal_dir / "llmster-install-location.json"
+
+    def model_search_paths(self) -> list[Path]:
+        return [Path(r) for r in self.model_roots] + [Path(self.home) / "models"]
+
+
+def _one_of(value, allowed: set[str], key: str, kind: str) -> str:
+    text = str(value)
+    if text not in allowed:
+        raise ValueError(f"runtime.lmstudio.{key} = {text!r} must be one of "
+                         f"{sorted(allowed)}")
+    return text
+
+
+def _str_list(value, key: str) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str) or not isinstance(value, (list, tuple)):
+        raise ValueError(f"runtime.lmstudio.{key} must be an array of strings")
+    out = [str(v).strip() for v in value]
+    if any(not v for v in out):
+        raise ValueError(f"runtime.lmstudio.{key} contains an empty entry")
+    return out
+
+
+def _reject_unknown(table: dict, allowed: set[str], future: set[str], where: str) -> None:
+    unknown = set(table) - allowed
+    if not unknown:
+        return
+    deferred = sorted(unknown & future)
+    if deferred:
+        raise ValueError(
+            f"{where}: not implemented by this build: {deferred} "
+            "(designed in docs/LMSTUDIO.md; remove them or wait for that phase)")
+    raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
+
+
+def runtime_from_config(table: Any) -> LmsRuntime:
+    """Build LmsRuntime from the [runtime.lmstudio] table. Raises ValueError."""
+    if not isinstance(table, dict):
+        raise ValueError("[runtime.lmstudio] must be a table")
+    _reject_unknown(table, _RUNTIME_KEYS, FUTURE_RUNTIME_KEYS, "runtime.lmstudio")
+    load_table = table.get("load") or {}
+    if not isinstance(load_table, dict):
+        raise ValueError("runtime.lmstudio.load must be a table")
+    _reject_unknown(load_table, {"context_length"}, FUTURE_LOAD_KEYS,
+                    "runtime.lmstudio.load")
+    context_length = int(load_table.get("context_length", 8192))
+    if context_length < 1:
+        raise ValueError("runtime.lmstudio.load.context_length must be >= 1")
+    try:
+        timeout_s = float(table.get("timeout_s", 20.0))
+    except (TypeError, ValueError):
+        raise ValueError("runtime.lmstudio.timeout_s must be a number") from None
+    if timeout_s <= 0:
+        raise ValueError("runtime.lmstudio.timeout_s must be > 0")
+    for key in ("bin", "home"):
+        if not str(table.get(key, "")).strip() and key in table:
+            raise ValueError(f"runtime.lmstudio.{key} must not be empty")
+    return LmsRuntime(
+        bin=str(table.get("bin") or LmsRuntime.bin),
+        home=str(table.get("home") or LmsRuntime.home),
+        supervisor=_one_of(table.get("supervisor", "auto"), SUPERVISORS,
+                           "supervisor", "runtime"),
+        require_is_daemon=bool(table.get("require_is_daemon", False)),
+        server_port=int(table.get("server_port", 1234)),
+        jit=_one_of(table.get("jit", "require_off"), JIT_POLICIES, "jit", "runtime"),
+        engine=str(table.get("engine", "latest-cuda")).strip(),
+        cuda_family=_one_of(table.get("cuda_family", "auto"), CUDA_FAMILIES,
+                            "cuda_family", "runtime"),
+        engine_drift=_one_of(table.get("engine_drift", "reload"),
+                             ENGINE_DRIFT_MODES, "engine_drift", "runtime"),
+        timeout_s=timeout_s,
+        loadable_archs=_str_list(table.get("loadable_archs"), "loadable_archs"),
+        excluded_archs=_str_list(table.get("excluded_archs"), "excluded_archs"),
+        model_roots=[str(p) for p in (table.get("model_roots") or [])],
+        load=LmsLoad(context_length=context_length),
+    )
+
+
+_RUNTIME_KEYS = {"bin", "home", "supervisor", "require_is_daemon", "server_port",
+                 "jit", "engine", "cuda_family", "engine_drift", "timeout_s",
+                 "loadable_archs", "excluded_archs", "model_roots", "load"}
+
+
+# --- the read-only CLI client ---------------------------------------------
+
+def _parse_json(text: str, what: str):
+    """Parse lms output, tolerating a banner before the payload."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    starts = [i for i in (text.find("["), text.find("{")) if i >= 0]
+    for i in sorted(starts):
+        try:
+            return json.loads(text[i:])
+        except ValueError:
+            continue
+    raise LmsError(f"lms {what} did not print JSON: {text[:200]!r}")
+
+
+class LmsClient:
+    """Spawns `lms` for status questions only."""
+
+    def __init__(self, rt: LmsRuntime, argv: list[str] | None = None):
+        self.rt = rt
+        self.argv = list(argv) if argv is not None else [rt.bin]
+
+    def _run(self, subcommand: tuple[str, ...], *flags: str):
+        if subcommand not in READ_ONLY:
+            raise LmsError(
+                f"refusing to run `lms {' '.join(subcommand)}`: this module is "
+                "read-only (docs/LMSTUDIO.md phase 1)")
+        cmd = [*self.argv, *subcommand, *flags, "--json"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=self.rt.timeout_s)
+        except FileNotFoundError:
+            raise LmsError(f"lms binary not found: {self.argv[0]} "
+                           "(set runtime.lmstudio.bin)") from None
+        except OSError as e:
+            raise LmsError(f"cannot run {self.argv[0]}: {e}") from None
+        except subprocess.TimeoutExpired:
+            raise LmsError(f"lms {' '.join(subcommand)} timed out after "
+                           f"{self.rt.timeout_s}s") from None
+        what = " ".join(subcommand)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise LmsError(f"lms {what} failed rc={proc.returncode}: {detail[:300]}")
+        return _parse_json(proc.stdout or "", what)
+
+    # -- CLI probes
+    def daemon_status(self) -> dict:
+        out = self._run(("daemon", "status"))
+        return out if isinstance(out, dict) else {"status": "unknown"}
+
+    def ls(self) -> list[dict]:
+        return [m for m in self._run(("ls",)) if isinstance(m, dict)]
+
+    def ps(self) -> list[dict]:
+        return [m for m in self._run(("ps",)) if isinstance(m, dict)]
+
+    def server_status(self) -> dict:
+        out = self._run(("server", "status"))
+        return out if isinstance(out, dict) else {"running": False}
+
+    # -- file observations (no subprocess at all)
+    def installed_engines(self) -> list[dict]:
+        """Engine packs on disk as <name>-<version> directories."""
+        root = self.rt.packs_dir
+        out: list[dict] = []
+        if not root.is_dir():
+            return out
+        for d in sorted(root.iterdir()):
+            if not d.is_dir() or not d.name.startswith(PACK_PREFIX):
+                continue
+            m = re.match(r"(.+)-(\d+\.\d+\.\d+)$", d.name)
+            if not m:
+                continue
+            out.append({"name": m.group(1), "version": m.group(2),
+                        "device": _device_of(m.group(1)), "path": str(d)})
+        return out
+
+    def selected_engine(self) -> dict | None:
+        """The app's own choice, read from backend-preferences-v2.json."""
+        prefs = self._read_json(self.rt.internal_dir / "backend-preferences-v2.json")
+        if not isinstance(prefs, dict):
+            return None
+        family = (prefs.get("formatDefaults") or {}).get("gguf")
+        version = ((prefs.get("versions") or {}).get(family)
+                   if isinstance(family, str) else None)
+        if not family:
+            return None
+        return {"name": family, "version": version}
+
+    def server_settings(self) -> dict:
+        cfg = self._read_json(self.rt.internal_dir / "http-server-config.json")
+        return cfg if isinstance(cfg, dict) else {}
+
+    def cli_prefs(self) -> dict:
+        prefs = self._read_json(self.rt.internal_dir / "cli-pref.json")
+        return prefs if isinstance(prefs, dict) else {}
+
+    @staticmethod
+    def _read_json(path: Path):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+
+_DEVICE_PATTERNS = (("cuda13", "cuda13"), ("cuda12", "cuda12"), ("cuda11", "cuda11"),
+                    ("cuda", "cuda"), ("vulkan", "vulkan"))
+
+
+def _device_of(pack_name: str) -> str:
+    for needle, device in _DEVICE_PATTERNS:
+        if needle in pack_name:
+            return device
+    return "cpu"
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(x) for x in version.split("."))
+    except ValueError:
+        return (0,)
+
+
+def best_engine(engines: list[dict], cuda_family: str) -> dict | None:
+    """Rank installed packs for the latest-cuda policy. Pure: unit-testable."""
+    if not engines:
+        return None
+    def matches(e: dict) -> bool:
+        device = e["device"]
+        if cuda_family == "cpu":
+            return device == "cpu"
+        if cuda_family == "vulkan":
+            return device == "vulkan"
+        if cuda_family in {"11", "12", "13"}:
+            return device == f"cuda{cuda_family}"
+        return device.startswith("cuda")            # "auto"
+    ranked = sorted((e for e in engines if matches(e)),
+                    key=lambda e: (_version_key(e["version"]), e["name"]),
+                    reverse=True)
+    if ranked:
+        return ranked[0]
+    if cuda_family == "auto":                        # no GPU pack at all: last resort
+        return sorted(engines, key=lambda e: (_version_key(e["version"]),
+                                              e["name"]), reverse=True)[0]
+    return None
+
+
+def engine_state(rt: LmsRuntime, engines: list[dict], selected: dict | None) -> dict:
+    """What the engine policy wants, what is selected, and the gap between them.
+
+    Phase 1 only reports. The remedy is printed as the command an operator runs;
+    the wrapper never invokes it.
+    """
+    state: dict[str, Any] = {"policy": rt.engine, "cuda_family": rt.cuda_family,
+                             "installed_count": len(engines), "drift": False,
+                             "ok": True, "why": None, "want": None,
+                             "selected": selected, "remedy": None}
+    if not engines:
+        state["ok"] = False
+        state["why"] = f"no llama.cpp engine packs under {rt.packs_dir}"
+        return state
+    if "@" in rt.engine:
+        name, _, version = rt.engine.partition("@")
+        pinned = next((e for e in engines
+                       if e["name"] == name and e["version"] == version), None)
+        state["want"] = {"name": name, "version": version}
+        if pinned is None:
+            state["ok"] = False
+            state["why"] = (f"engine pack missing: {name}@{version} "
+                            f"(not installed under {rt.packs_dir})")
+            state["remedy"] = f"lms runtime select {name}   # after installing it"
+        else:
+            state["remedy"] = f"lms runtime select {name} --version {version}"
+    elif rt.engine.startswith(PACK_PREFIX):
+        family = [e for e in engines if e["name"] == rt.engine]
+        want = sorted(family, key=lambda e: (_version_key(e["version"]),),
+                      reverse=True)[:1]
+        state["want"] = want[0] if want else {"name": rt.engine, "version": None}
+        if not family:
+            state["ok"] = False
+            state["why"] = f"engine pack family not installed: {rt.engine}"
+        else:
+            state["remedy"] = f"lms runtime select {rt.engine}"
+    else:
+        want = best_engine(engines, rt.cuda_family)
+        state["want"] = want
+        if want is None:
+            state["ok"] = False
+            state["why"] = (f"no installed engine matches cuda_family = "
+                            f"{rt.cuda_family!r}; have "
+                            f"{sorted({e['device'] for e in engines})}")
+        else:
+            state["remedy"] = f"lms runtime select {want['name']}"
+    if state["want"] and selected:
+        state["drift"] = (selected.get("name") != state["want"]["name"]
+                          or selected.get("version") != state["want"].get("version"))
+    return state
+
+
+# --- observation -----------------------------------------------------------
+
+@dataclass
+class Observation:
+    """One snapshot of LM Studio. Every field degrades to empty plus an error."""
+    supervisor: dict = field(default_factory=dict)
+    server: dict = field(default_factory=dict)
+    store: list[dict] = field(default_factory=list)
+    loaded: list[dict] = field(default_factory=list)
+    engines: dict = field(default_factory=dict)
+    engine_rows: list = field(default_factory=list)
+    settings: dict = field(default_factory=dict)
+    cli_prefs: dict = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    probed: bool = False
+
+    @property
+    def running(self) -> bool:
+        return self.supervisor.get("status") == "running"
+
+    def store_by_key(self) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for m in self.store:
+            key = m.get("modelKey") or m.get("indexedModelIdentifier")
+            if key:
+                out[str(key)] = m
+        return out
+
+    def loaded_by_identifier(self) -> dict[str, dict]:
+        return {str(r["identifier"]): r for r in self.loaded if r.get("identifier")}
+
+
+def observe(rt: LmsRuntime, client: LmsClient) -> Observation:
+    """Ask LM Studio for the truth. Never raises: failures land in .errors.
+
+    Probes are ordered so a stopped supervisor is never woken by a status
+    question: `daemon status` decides whether the remaining CLI calls happen.
+    File-based observations continue regardless -- engine packs and settings are
+    readable while everything is shut down.
+    """
+    obs = Observation()
+    obs.settings = client.server_settings()
+    obs.cli_prefs = client.cli_prefs()
+    rows = client.installed_engines()
+    obs.engine_rows = rows
+    obs.engines = engine_state(rt, rows, client.selected_engine())
+    try:
+        obs.supervisor = client.daemon_status()
+    except LmsError as e:
+        obs.errors.append(str(e))
+        return obs
+    if not obs.running:
+        return obs                       # do not wake the daemon for ls/ps/server
+    for label, probe in (("ls", client.ls), ("ps", client.ps),
+                         ("server status", client.server_status)):
+        try:
+            result = probe()
+        except LmsError as e:
+            obs.errors.append(str(e))
+            continue
+        if label == "ls":
+            obs.store = result
+        elif label == "ps":
+            obs.loaded = result
+        else:
+            obs.server = result
+    obs.probed = True
+    return obs
+
+
+# --- views -----------------------------------------------------------------
+
+def _age_s(epoch_ms) -> float | None:
+    if not isinstance(epoch_ms, (int, float)):
+        return None
+    import time
+    return round(max(0.0, time.time() - epoch_ms / 1000.0), 1)
+
+
+def models_view(cfg: Config, obs: Observation | None) -> dict:
+    """Merged model table across every backend kind: is this answerable now?"""
+    loaded = obs.loaded_by_identifier() if obs else {}
+    store = obs.store_by_key() if obs else {}
+    routed: set[str] = set()
+    models: list[dict] = []
+    for b in cfg.backends:
+        if b.kind != "lmstudio":
+            for m in b.models:
+                routed.add(m)
+                models.append({"backend": b.name, "kind": b.kind, "model": m,
+                               "resident": None, "state": None})
+            continue
+        rec = loaded.get(b.identifier)
+        for m in b.models:
+            routed.add(m)
+            entry: dict[str, Any] = {"backend": b.name, "kind": b.kind, "model": m,
+                                     "resident": False, "state": None,
+                                     "identifier": b.identifier}
+            if rec and rec.get("modelKey") == m:
+                entry.update(
+                    resident=True, state=rec.get("status"),
+                    queued=rec.get("queued"),
+                    context_length=rec.get("contextLength"),
+                    ttl_ms=rec.get("ttlMs"),
+                    last_used_age_s=_age_s(rec.get("lastUsedTime")),
+                    engine=rec.get("engine"),
+                    engine_config_file=rec.get("engineConfigFileEnabled"))
+            elif rec:
+                # Another model holds this backend; switching is phase 2's job.
+                entry["held_by"] = rec.get("modelKey")
+            meta = store.get(m)
+            if meta:
+                entry.update(architecture=meta.get("architecture"),
+                             max_context_length=meta.get("maxContextLength"),
+                             size_bytes=meta.get("sizeBytes"),
+                             quantization=(meta.get("quantization") or {}).get("name"),
+                             vision=meta.get("vision"),
+                             format=meta.get("format"),
+                             params=meta.get("paramsString"))
+            else:
+                entry["known_to_lmstudio"] = False
+            models.append(entry)
+    unrouted = []
+    if obs and obs.store:
+        for key, meta in store.items():
+            if key in routed:
+                continue
+            unrouted.append({"model": key, "architecture": meta.get("architecture"),
+                             "size_bytes": meta.get("sizeBytes"),
+                             "max_context_length": meta.get("maxContextLength"),
+                             "vision": meta.get("vision"),
+                             "quantization": (meta.get("quantization") or {}).get("name")})
+    out: dict[str, Any] = {"models": models, "unrouted": unrouted}
+    if cfg.lmstudio is None:
+        out["lmstudio"] = {"configured": False}
+    elif obs is None:
+        out["lmstudio"] = {"configured": True, "observed": False}
+    else:
+        out["lmstudio"] = {"configured": True, "observed": obs.probed,
+                           "running": obs.running, "errors": obs.errors}
+    return out
+
+
+def runtime_view(cfg: Config, obs: Observation | None) -> dict:
+    """Supervisor, engine and server truth -- the control plane read-out."""
+    rt = cfg.lmstudio
+    if rt is None:
+        return {"configured": False,
+                "reason": "no [runtime.lmstudio] table in the config"}
+    view: dict[str, Any] = {
+        "configured": True,
+        "bin": rt.bin,
+        "home": rt.home,
+        "policy": {"supervisor": rt.supervisor,
+                   "require_is_daemon": rt.require_is_daemon,
+                   "jit": rt.jit, "engine": rt.engine,
+                   "cuda_family": rt.cuda_family, "engine_drift": rt.engine_drift,
+                   "loadable_archs": rt.loadable_archs,
+                   "excluded_archs": rt.excluded_archs,
+                   "context_length": rt.load.context_length},
+        "backends": [b.name for b in cfg.backends if b.kind == "lmstudio"],
+    }
+    if obs is None:
+        view["observed"] = False
+        return view
+    jit_flag = obs.settings.get("justInTimeModelLoading")
+    ours = {b.identifier for b in cfg.backends if b.kind == "lmstudio"}
+    foreign = [{"modelKey": r.get("modelKey"), "identifier": r.get("identifier"),
+                "ttlMs": r.get("ttlMs"), "status": r.get("status")}
+               for r in obs.loaded if r.get("identifier") not in ours]
+    view.update({
+        "observed": obs.probed,
+        "supervisor": {**obs.supervisor,
+                       "mode": _supervisor_mode(obs.supervisor),
+                       "policy_ok": _supervisor_policy_ok(rt, obs),
+                       "llmster_installed": rt.llmster_location.exists()},
+        "server": {**obs.server, "configured_port": rt.server_port,
+                   "jit_loading": jit_flag,
+                   "bind": obs.settings.get("networkInterface"),
+                   "auto_start_on_launch": obs.settings.get("autoStartOnLaunch")},
+        "engine": obs.engines,
+        "loaded_count": len(obs.loaded),
+        "unmanaged_loaded": foreign,
+        "lmstudio_may_reload": obs.cli_prefs.get("lastLoadedModels") or [],
+        "errors": obs.errors,
+    })
+    return view
+
+
+def _supervisor_mode(supervisor: dict) -> str:
+    if supervisor.get("status") != "running":
+        return "stopped"
+    return "llmster" if supervisor.get("isDaemon") else "desktop_app"
+
+
+def _supervisor_policy_ok(rt: LmsRuntime, obs: Observation) -> bool | None:
+    """None means 'nothing to check yet' (not running / not observed)."""
+    if not obs.probed or not obs.running:
+        return None
+    mode = _supervisor_mode(obs.supervisor)
+    if rt.supervisor == "llmster" and mode != "llmster":
+        return False
+    if rt.supervisor == "external" and mode != "desktop_app":
+        return False
+    if rt.require_is_daemon and mode != "llmster":
+        return False
+    return True
+
+
+# --- GGUF header -----------------------------------------------------------
+
+_GGUF_TYPES = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 10: "Q",
+               11: "q", 12: "d"}
+
+
+def gguf_architecture(path: Path, max_header_bytes: int = 4 * 1024 * 1024) -> str | None:
+    """Read general.architecture from a GGUF file. Returns None, never raises.
+
+    Lets check-config confirm an architecture from disk instead of trusting the
+    index alone -- the architectures this box cannot run (strata-ple, qwen4exp,
+    dflash) fail at load, so catching them in config is cheaper than a 502.
+    """
+    import struct
+    try:
+        with path.open("rb") as f:
+            head = f.read(8)                             # magic + version
+            if head[:4] != b"GGUF" or len(head) < 8:
+                return None
+            version = struct.unpack("<I", head[4:8])[0]
+            if version < 1:
+                return None
+            count_fmt = "<Q" if version >= 3 else "<I"
+            size = 8 if version >= 3 else 4
+            n_tensors = struct.unpack(count_fmt, f.read(size))[0]   # then tensors,
+            n_kv = struct.unpack(count_fmt, f.read(size))[0]        # then the KV count
+            if n_tensors > 10_000_000 or n_kv > 1_000_000:
+                return None                      # corrupt or not really GGUF
+            blob = f.read(max_header_bytes)
+            pos = 0
+
+            def text() -> str | None:
+                nonlocal pos
+                if pos + 8 > len(blob):
+                    return None
+                (length,) = struct.unpack("<Q", blob[pos:pos + 8])
+                pos += 8
+                if length > 1_000_000 or pos + length > len(blob):
+                    return None
+                out = blob[pos:pos + length].decode("utf-8", "replace")
+                pos += length
+                return out
+
+            def skip(kind: int, depth: int = 0) -> bool:
+                nonlocal pos
+                if kind == 8:
+                    return text() is not None
+                if kind == 7:
+                    pos += 1
+                    return True
+                fmt = _GGUF_TYPES.get(kind)
+                if fmt:
+                    pos += struct.calcsize("<" + fmt)
+                    return pos <= len(blob)
+                if kind == 9:
+                    if depth > 4:
+                        return False
+                    if pos + 12 > len(blob):
+                        return False
+                    elem, (n,) = (struct.unpack("<I", blob[pos:pos + 4])[0],
+                                  struct.unpack("<Q", blob[pos + 4:pos + 12]))
+                    pos += 12
+                    if n > 1_000_000:
+                        return False
+                    return all(skip(elem, depth + 1) for _ in range(n))
+                return False
+
+            for _ in range(n_kv):
+                key = text()
+                if key is None or pos + 4 > len(blob):
+                    return None
+                # the value type is a uint32, not a byte: getting this wrong is
+                # invisible until a real file is parsed
+                (kind,) = struct.unpack("<I", blob[pos:pos + 4])
+                pos += 4
+                if key == GGUF_ARCH_KEY:
+                    if kind != 8:
+                        return None
+                    return text()
+                if not skip(kind):
+                    return None
+    except (OSError, struct.error, IndexError, MemoryError, ValueError):
+        return None
+    return None
+
+
+def find_model_file(rel_path: str, roots: list[Path]) -> Path | None:
+    """Locate a model file the index reports by relative path."""
+    if not rel_path or Path(rel_path).is_absolute():
+        return None
+    for root in roots:
+        candidate = root / rel_path
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+# --- does this engine build even know the architecture? ---------------------
+
+_SCAN_FILE_CAP = 64 * 1024 * 1024
+_SCAN_TOTAL_CAP = 256 * 1024 * 1024
+_SCAN_PREFIXES = ("llama", "ggml")          # where llama.cpp keeps arch name tables
+_ARCH_TOKEN = re.compile(r"[A-Za-z0-9_.-]{2,}")
+
+
+def pack_supports_architecture(pack_path: Path, arch: str) -> bool | None:
+    """Look for the architecture's name in an engine pack's own binaries.
+
+    True if found, False if the pack has scan-able binaries and does not
+    mention it, None when nothing could be read -- "cannot tell" is
+    deliberately distinct from "no".
+
+    This is why the wrapper does not carry a list of unfriendly architectures:
+    measured on this box, ``strata-ple`` appears in none of the 25 installed
+    packs, while ``qwen4exp``, ``dflash`` and ``muse-glimmer`` appear in the
+    recent ones and not in 1.65.0 or 2.14.0. Only the binary knows, and an
+    unsupported architecture fails at load rather than degrading, so asking it
+    is cheaper than trusting a list somebody typed.
+    """
+    if not arch or not _ARCH_TOKEN.fullmatch(arch):
+        return None
+    # The terminator is part of the match: "qwen3" must not be satisfied by the
+    # "qwen3" inside "qwen35moe", which is a different architecture.
+    needle = arch.encode() + b"\x00"
+    try:
+        if not pack_path.is_dir():
+            return None
+        candidates = sorted(p for pattern in ("*.dll", "*.exe")
+                            for p in pack_path.glob(pattern)
+                            if p.name.lower().startswith(_SCAN_PREFIXES))
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    total = 0
+    for path in candidates:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size > _SCAN_FILE_CAP:
+            continue                        # vendor blobs: arch names are not in them
+        total += size
+        if total > _SCAN_TOTAL_CAP:
+            return None                     # gave up: cannot tell
+        try:
+            with path.open("rb") as f:
+                tail = b""
+                while True:
+                    chunk = f.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    if needle in tail + chunk:
+                        return True
+                    tail = chunk[-(len(needle) - 1 or 1):]
+        except OSError:
+            continue
+    return False
+
+
+def scan_pack(rt: LmsRuntime, pack: dict | None, arch: str,
+              cache: dict) -> bool | None:
+    """pack_supports_architecture, memoised per (pack, architecture).
+
+    The architecture is part of the key: without it the first architecture
+    scanned for a pack answers for all the others, and a pack that has qwen3
+    would also appear to have strata-ple.
+    """
+    if not pack or not pack.get("name") or not pack.get("version"):
+        return None
+    key = (str(pack["name"]), str(pack["version"]), str(arch))
+    if key not in cache:
+        cache[key] = pack_supports_architecture(
+            rt.packs_dir / f"{pack['name']}-{pack['version']}", arch)
+    return cache[key]
+
+
+def scan_installed(rt: LmsRuntime, packs: list[dict], arch: str, cache: dict) -> bool | None:
+    """Whether any installed engine pack mentions the architecture.
+
+    True if one does, False if at least one pack was readable and none of them
+    do, None when nothing could be read. False here means no engine on this
+    machine can load the architecture, which is as close to certain as a
+    binary scan gets.
+    """
+    answers = [scan_pack(rt, p, arch, cache) for p in packs]
+    if True in answers:
+        return True
+    return False if False in answers else None
+
+
+# --- validation ------------------------------------------------------------
+
+def validate(cfg: Config, obs: Observation | None = None) -> tuple[list[str], list[str]]:
+    """Return (errors, warnings). Errors mean: do not serve this config.
+
+    Static rules run always. Rules that need LM Studio's answer run only when
+    an Observation is supplied, so check-config stays usable (and CI stays
+    green) on a machine with no LM Studio installed.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    rt = cfg.lmstudio
+    lm_backends = [b for b in cfg.backends if b.kind == "lmstudio"]
+
+    if rt is None:
+        if lm_backends:
+            errors.append("kind = \"lmstudio\" backends need a [runtime.lmstudio] table")
+        return errors, warnings
+    if not lm_backends:
+        warnings.append("[runtime.lmstudio] configured but no kind = \"lmstudio\" "
+                        "backend uses it")
+
+    if set(rt.loadable_archs) & set(rt.excluded_archs):
+        errors.append("runtime.lmstudio: an architecture cannot be both "
+                      "loadable_archs and excluded_archs: "
+                      f"{sorted(set(rt.loadable_archs) & set(rt.excluded_archs))}")
+
+    identifiers: dict[str, str] = {}
+    for b in lm_backends:
+        where = f"backend {b.name!r}"
+        if not b.identifier or str(b.identifier).split() != [str(b.identifier)]:
+            errors.append(f"{where}: identifier must be a single non-empty token")
+        elif b.identifier in identifiers:
+            errors.append(f"{where}: identifier {b.identifier!r} already used by "
+                          f"backend {identifiers[b.identifier]!r}; two loads under "
+                          "one identifier is the double-start bug")
+        else:
+            identifiers[b.identifier] = b.name
+        if b.resident != RESIDENT_AUTO and b.resident not in b.models:
+            errors.append(f"{where}: resident = {b.resident!r} is not in models "
+                          f"{b.models}; it could never be loaded")
+        if b.default and rt.excluded_archs:
+            errors.append(f"{where}: a default = true backend can receive any "
+                          "model, so it must not be an lmstudio backend while "
+                          f"excluded_archs = {rt.excluded_archs}")
+        port = b.parsed.port or 80
+        if port != rt.server_port:
+            errors.append(f"{where}: base_url port {port} != runtime.lmstudio."
+                          f"server_port {rt.server_port}; the wrapper would proxy "
+                          "to a port LM Studio does not serve")
+        if b.health_path == "/health":
+            errors.append(f"{where}: LM Studio's REST API has no /health "
+                          "(that is llama.cpp's path); use "
+                          'health_path = "/api/v0/models"')
+        if b.idle_timeout_s <= 0:
+            warnings.append(f"{where}: idle_timeout_s = 0 means this backend's "
+                            "models are never evicted by the wrapper")
+
+    # Engine packs are on disk whether or not the supervisor is running.
+    client = LmsClient(rt)
+    engines = client.installed_engines()
+    state = engine_state(rt, engines, client.selected_engine())
+    if obs is None:
+        if not state["ok"]:
+            errors.append(f"engine policy: {state['why']}")
+        elif state["drift"]:
+            warnings.append(f"engine drift: LM Studio has "
+                            f"{(state['selected'] or {}).get('name')}@"
+                            f"{(state['selected'] or {}).get('version')} selected, "
+                            f"policy wants {(state['want'] or {}).get('name')}@"
+                            f"{(state['want'] or {}).get('version')}; this build "
+                            f"does not select engines (run: {state['remedy']})")
+
+    if obs is None:
+        return errors, warnings
+
+    for message in obs.errors:
+        warnings.append(f"lmstudio probe: {message}")
+    if not obs.running:
+        warnings.append("LM Studio's model service is not running: nothing could "
+                        "be validated against the model store")
+        return errors, warnings
+
+    if obs.probed:
+        cache: dict[tuple[str, str, str], bool | None] = {}
+        _validate_store(cfg, rt, obs, errors, warnings, cache)
+        _validate_loaded(cfg, rt, obs, errors, warnings)
+        if obs.settings:
+            jit_flag = obs.settings.get("justInTimeModelLoading")
+            if rt.jit == "require_off" and jit_flag is True:
+                errors.append("LM Studio just-in-time model loading is enabled: "
+                              "any client request would load a model the wrapper "
+                              "did not ask for. Turn it off in Server Settings, "
+                              'or set jit = "allow" if you mean it')
+        else:
+            warnings.append("cannot read http-server-config.json: the JIT "
+                            "policy could not be verified")
+        if obs.server and obs.server.get("running") is False:
+            warnings.append("LM Studio's REST server is stopped; requests to an "
+                            "lmstudio backend fail until it is started (this "
+                            "build does not start it)")
+        policy_ok = _supervisor_policy_ok(rt, obs)
+        if policy_ok is False:
+            errors.append(
+                f"supervisor mode mismatch: supervisor = {rt.supervisor!r}, "
+                f"require_is_daemon = {rt.require_is_daemon!r}, but LM Studio is "
+                f"reporting {_supervisor_mode(obs.supervisor)!r}")
+        if rt.supervisor == "llmster" and not rt.llmster_location.exists():
+            errors.append(f"supervisor = \"llmster\" but {rt.llmster_location} is "
+                          "absent: llmster is a separate product (docs/LMSTUDIO.md, "
+                          "Supervisor modes)")
+    return errors, warnings
+
+
+def _validate_store(cfg: Config, rt: LmsRuntime, obs: Observation,
+                    errors: list[str], warnings: list[str],
+                    cache: dict) -> None:
+    import difflib
+    store = obs.store_by_key()
+    known_archs: dict[str, str] = {}
+    for b in cfg.backends:
+        if b.kind != "lmstudio":
+            continue
+        for m in b.models:
+            meta = store.get(m)
+            if meta is None:
+                close = difflib.get_close_matches(m, store, n=3, cutoff=0.6)
+                errors.append(f"backend {b.name!r}: model {m!r} is not in LM "
+                              f"Studio's model store{': did you mean ' + str(close) if close else ''}")
+                continue
+            arch = str(meta.get("architecture") or "")
+            known_archs[m] = arch
+            max_ctx = meta.get("maxContextLength")
+            if isinstance(max_ctx, int) and max_ctx and rt.load.context_length > max_ctx:
+                errors.append(
+                    f"runtime.lmstudio.load.context_length = "
+                    f"{rt.load.context_length} exceeds {m!r}'s maxContextLength "
+                    f"{max_ctx}")
+            on_disk = find_model_file(str(meta.get("path") or ""),
+                                      rt.model_search_paths())
+            if on_disk is not None:
+                disk_arch = gguf_architecture(on_disk)
+                if disk_arch and arch and disk_arch != arch:
+                    warnings.append(f"{m}: LM Studio's index says architecture "
+                                    f"{arch!r} but {on_disk.name} says {disk_arch!r}")
+    for m, arch in sorted(known_archs.items()):
+        reason = _arch_refusal_reason(rt, obs, arch, cache)
+        if reason:
+            errors.append(f"backend routing: model {m!r} {reason}")
+    _warn_if_selected_engine_lacks_archs(rt, obs, known_archs, warnings, cache)
+
+
+def _arch_refusal_reason(rt: LmsRuntime, obs: Observation, arch: str,
+                         cache: dict) -> str | None:
+    """Why this architecture cannot be served here, or None.
+
+    One source of truth for two callers: check-config reports it, and the proxy
+    refuses on it, so what an operator sees before starting is what a client
+    gets on the request. Declared policy is answered first: it is the
+    operator's own words and does not need the binary scan.
+    """
+    if not arch:
+        return None
+    if arch in rt.excluded_archs:
+        return (f"has architecture {arch!r}, which no installed llama.cpp pack "
+                "implements; route it to the backend that does "
+                "(docs/LMSTUDIO.md, Discovery and validation)")
+    if rt.loadable_archs:
+        # A declared whitelist is the operator answering "can this run here?", so
+        # it settles the question and the binary scan is not consulted: a fork's
+        # engine may know an architecture the stock packs' strings do not show.
+        if arch in rt.loadable_archs:
+            return None
+        return (f"has architecture {arch!r}, not in runtime.lmstudio.loadable_archs "
+                f"{rt.loadable_archs}")
+    if scan_installed(rt, obs.engine_rows, arch, cache) is False:
+        return (f"has architecture {arch!r}: no installed engine pack mentions it, "
+                "so nothing here could load it. Route it to the backend that does, "
+                "or say otherwise in loadable_archs")
+    return None
+
+
+def route_refusal(rt: LmsRuntime, backend: Backend, model: str,
+                  obs: Observation, cache: dict | None = None) -> str | None:
+    """Why this model cannot be served by LM Studio right now, or None.
+
+    The request-time twin of the check-config store rules, kept deliberately
+    narrow: an unknown model or an architecture no engine implements is a
+    refusal with a reason, because the alternative is asking LM Studio to load
+    something that will fail after the client has paid for a connection.
+    """
+    meta = obs.store_by_key().get(model)
+    if meta is None:
+        return (f"model {model!r} is not in LM Studio's model store; LM Studio can "
+                "only serve what it has downloaded")
+    reason = _arch_refusal_reason(rt, obs, str(meta.get("architecture") or ""),
+                                  cache if cache is not None else {})
+    if reason is None:
+        return None
+    return (f"backend {backend.name!r} cannot serve {model!r}: it "
+            f"{reason} (docs/LMSTUDIO.md, Discovery and validation)")
+
+
+def _warn_if_selected_engine_lacks_archs(rt: LmsRuntime, obs: Observation,
+                                         known_archs: dict[str, str],
+                                         warnings: list[str], cache: dict) -> None:
+    """Warn about architectures the selected engine pack never mentions.
+
+    Only advice: another installed pack has it, so an engine change -- not a
+    routing change -- is what the operator may want.
+    """
+    engines = obs.engines or {}
+    pack = engines.get("selected") or {}
+    if not (rt.packs_dir / f"{pack.get('name')}-{pack.get('version')}").is_dir():
+        pack = engines.get("want") or {}
+    whitelist, blacklist = set(rt.loadable_archs), set(rt.excluded_archs)
+    for m, arch in sorted(known_archs.items()):
+        if not arch or arch in blacklist or arch in whitelist:
+            continue
+        if scan_installed(rt, obs.engine_rows, arch, cache) is not True:
+            continue                       # refused already, or nothing to compare
+        if scan_pack(rt, pack, arch, cache) is False:
+            warnings.append(
+                f"model {m!r}: architecture {arch!r} does not appear in engine pack "
+                f"{pack.get('name')}@{pack.get('version')}, though another installed "
+                "pack has it; the selected engine would fail to load it. Apply the "
+                "engine remedy in /wrap/runtime, or route the model elsewhere")
+
+
+def _validate_loaded(cfg: Config, rt: LmsRuntime, obs: Observation,
+                     errors: list[str], warnings: list[str]) -> None:
+    ours = {b.identifier for b in cfg.backends if b.kind == "lmstudio"}
+    for r in obs.loaded:
+        identifier = r.get("identifier")
+        if identifier not in ours:
+            warnings.append(
+                f"model {r.get('modelKey')!r} is loaded outside the wrapper "
+                f"(identifier {identifier!r}"
+                + (", no ttl: it will never be evicted"
+                   if not r.get("ttlMs") else "")
+                + ")")
+            continue
+        ttl = r.get("ttlMs")
+        if not ttl:
+            errors.append(f"backend {identifier!r}: resident model "
+                          f"{r.get('modelKey')!r} has no ttl, so it will not sleep "
+                          "when the wrapper is not running")
+        elif r.get("queued"):
+            warnings.append(f"backend {identifier!r}: {r['queued']} request(s) "
+                            "queued; eviction is blocked by design")

@@ -185,19 +185,69 @@ quantization, vision, trainedForToolUse, maxContextLength, variants,
 selectedVariant`. `check-config` refuses, naming each problem:
 
 - a model claimed by two backends -- that is the double-start bug in config form;
-- a `modelKey` LM Studio does not know (typo, or deleted from disk);
-- `context_length > maxContextLength`;
-- an `architecture` the configured engine cannot run. `strata-ple`, `qwen4exp`
-  and `dflash` have zero presence in any installed llama.cpp pack, so those
-  models belong to PolyStrata and must never be routable to an LM Studio
-  backend. `excluded_archs` / `loadable_archs` per runtime; the stdlib GGUF
-  header parser already in this repo can confirm arch from disk instead of
-  trusting `lms ls` alone.
+- a `modelKey` LM Studio does not know (typo, or deleted from disk), with the
+  three closest names suggested;
+- `context_length > maxContextLength` (measured: `qwen4-35b-a3b` reports 4096,
+  so a wrapper-wide 8192 is refused rather than silently clipped);
+- an `architecture` that cannot run here. Detection is automatic, enforcement
+  is declared. The wrapper reads the architecture name out of the installed
+  engine packs' own `llama*`/`ggml*` binaries (name plus its NUL terminator, so
+  `qwen3` is not satisfied by `qwen35moe`) and answers in two tiers: no
+  installed pack mentions it -> error; the selected pack lacks it but another
+  installed pack has it -> warning, because an engine change may be what the
+  operator wants. Measured on this box, over all 25 installed packs:
+  `strata-ple` in none (so `qwen4-35b-a3b` is PolyStrata's, permanently), while
+  `qwen4exp`, `dflash` and `muse-glimmer` appear in the ten packs at 2.65.0 and
+  newer and not in 1.65.0 or 2.14.0 -- which is why no list of "unfriendly"
+  architectures is hardcoded here; only the binaries know, and an unsupported
+  architecture fails at load rather than degrading. `excluded_archs` states the
+  same verdict in the operator's words, `loadable_archs` is the whitelist that
+  overrides the scan (a fork's engine may know an architecture the stock
+  strings do not show). The stdlib GGUF header parser also cross-checks the
+  index against the file on disk and warns when they disagree.
+
+The same rules answer a request: the proxy refuses an unroutable model with
+503 and the reason, using the cached observation only (fresh within
+`policy_ttl_s`, default 20 s), so no client request ever spawns `lms` to decide
+admission. Health comes first: with the REST server down, 502 naming the stage
+is the honest answer.
 
 `GET /wrap/models` returns the merged view across all backend kinds --
 resident?, state, arch, ctx, size, ttl, lastUsedTime, engine. `GET
 /wrap/runtime` reports supervisor mode (`isDaemon`), version, selected engine
 pack, and policy drift. Auth is the existing `admin_auth` switch; no new secret.
+
+## What phase 1 implements
+
+Read-only: this build asks LM Studio questions and never changes anything.
+
+Keys it reads, and refuses anything else with "not implemented by this build"
+(a key is accepted only if this build reads it, so a config cannot quietly
+promise behaviour that does not exist):
+
+- `[runtime.lmstudio]`: `bin`, `home`, `supervisor`, `require_is_daemon`,
+  `server_port`, `jit`, `engine`, `cuda_family`, `engine_drift`, `timeout_s`,
+  `loadable_archs`, `excluded_archs`, `model_roots`, and
+  `[runtime.lmstudio.load] context_length`.
+- `[[backends]]` with `kind = "lmstudio"`: `models`, `default`, `health_path`,
+  `idle_timeout_s`, `start_timeout_s`, `resident`, `identifier`. Process keys
+  (`service_name`, `command`) are refused -- the wrapper does not own it.
+- Deferred by design: `vram_budget_mib`, `allow_daemon_restart`, `estimate`,
+  `load.gpu/parallel/speculative`, and the lifecycle keys (`group`,
+  `exclusive`, `drain_timeout_s`, `server_idle_timeout_s`), which arrive with
+  the phase that acts on them.
+
+Probe ordering matters: `lms daemon status --json` is asked first and, if the
+supervisor is not running, `ls`/`ps`/`server status` are skipped, because those
+commands would wake it. `lms server status --json` answers
+`{"running":bool,"port":N}` and does not start the server. File-based
+observations -- pack directories, `http-server-config.json`,
+`backend-preferences-v2.json`, `cli-pref.json` -- are read regardless, so
+`check-config` still reports engine policy with everything shut down.
+
+`check-config` runs static rules always and live rules when `lms` exists;
+`--offline` forces static-only (CI has no LM Studio). `serve` refuses to start
+on static errors but never blocks on LM Studio being down.
 
 ## Supervisor modes -- the headless question
 
@@ -227,8 +277,12 @@ updater, and everything the wrapper needs already works against `external`.
 
 ## Failure semantics
 
-Failures surface as 502 with the failing stage named, bounded by
-`start_timeout_s` -- never a hang, matching the existing backends:
+Today (phase 1): 502 naming the stage when LM Studio's REST server does not
+answer `health_path`, 503 with the routing reason when a model cannot run on
+this engine, 501 when asked to start or stop a backend whose lifecycle belongs
+to LM Studio. Never a hang, matching the existing backends.
+
+Phase 2 adds the rest of the vocabulary, bounded by `start_timeout_s`:
 `supervisor not running`, `supervisor mode mismatch (expected llmster, desktop
 app is hosting)`, `jit loading enabled`, `engine pack missing <name>@<ver>`,
 `guardrail refused load`, `vram budget exceeded (need X, budget Y)`,
@@ -236,8 +290,11 @@ app is hosting)`, `jit loading enabled`, `engine pack missing <name>@<ver>`,
 
 ## Phasing
 
-1. **Discovery, read-only.** `lms ls/ps/daemon status --json` parsing,
-   `/wrap/models`, `/wrap/runtime`, `check-config` validation. No lifecycle risk.
+1. **Discovery, read-only. Done.** `lms ls/ps/daemon status/server status
+   --json` parsing, `/wrap/models`, `/wrap/runtime`, `check-config` validation
+   (static always, live when `lms` exists), request-time admission. Nothing in
+   this phase can change LM Studio's state; the client refuses mutating
+   commands by allowlist, not by convention.
 2. **LmStudioDriver.** ensure_up/down, JIT assertion, exclusivity within its
    own backends, TTL + reaper sleep, server ownership.
 3. **Engine policy** with drift modes and reload-on-engine-change.
@@ -251,8 +308,10 @@ app is hosting)`, `jit loading enabled`, `engine pack missing <name>@<ver>`,
 ## Non-goals
 
 No engine pack install/update/delete. No writing LM Studio's settings or state
-files -- verify and instruct, never fight a running app (in particular leave
-`cli-pref.json`'s `autoStartServer` alone; the wrapper owns the server).
+files -- verify and instruct, never fight a running app. (`cli-pref.json` was
+checked: it holds `autoLaunchMinimizedWarned`, `importWillMoveWarned` and
+`lastLoadedModels`, and there is no `autoStartServer` key -- the wrapper starts
+and stops the REST server itself in phase 2, it does not set a vendor flag.)
 No killing of processes the wrapper did not spawn. No GUI automation. No TLS.
 
 ## Open questions

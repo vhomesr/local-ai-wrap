@@ -7,15 +7,56 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import lmstudio
 from .app import ConfigError, Wrap, load_config
 
 SERVICE_NAME = "local-ai-wrap"
+
+
+def _validate(cfg, offline: bool) -> tuple[list[str], list[str]]:
+    """Validate, live when LM Studio is reachable from here.
+
+    The live rules need `lms`, so on a machine without LM Studio -- or in CI --
+    they are skipped with a note instead of failing: check-config must stay
+    usable as a pure config check.
+    """
+    if cfg.lmstudio is None:
+        return lmstudio.validate(cfg)
+    rt = cfg.lmstudio
+    if offline:
+        errors, warnings = lmstudio.validate(cfg)
+        return errors, warnings + ["live checks skipped (--offline)"]
+    if not Path(rt.bin).exists():
+        errors, warnings = lmstudio.validate(cfg)
+        return errors, warnings + [f"lmstudio not probed: no lms binary at {rt.bin}"]
+    obs = lmstudio.observe(rt, lmstudio.LmsClient(rt))
+    errors, warnings = lmstudio.validate(cfg, obs)
+    if obs.probed:
+        engine = obs.engines.get("want") or {}
+        print("  lmstudio: "
+              f"supervisor={_mode(obs)}"
+              f"{' ' + str(obs.supervisor.get('version')) if obs.supervisor.get('version') else ''}, "
+              f"engine={engine.get('name')}@{engine.get('version')}"
+              f"{' (drift)' if obs.engines.get('drift') else ''}, "
+              f"server={'up' if obs.server.get('running') else 'down'} on "
+              f"{obs.server.get('port', rt.server_port)}, "
+              f"jit={'on' if obs.settings.get('justInTimeModelLoading') else 'off'}, "
+              f"store={len(obs.store)} loaded={len(obs.loaded)}")
+    return errors, warnings
+
+
+def _mode(obs) -> str:
+    if not obs.running:
+        return "stopped"
+    return "llmster" if obs.supervisor.get("isDaemon") else "desktop-app"
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="local-ai-wrap")
     ap.add_argument("command", choices=["serve", "install", "uninstall", "check-config"])
     ap.add_argument("--config", default="local-ai-wrap.toml")
+    ap.add_argument("--offline", action="store_true",
+                    help="with check-config: never run `lms`, validate the file only")
     args = ap.parse_args(argv)
     config_path = str(Path(args.config).resolve())
 
@@ -25,12 +66,30 @@ def main(argv=None) -> int:
         print(f"ok: {len(cfg.backends)} backend(s) "
               f"{[b.name for b in cfg.backends]} listen {cfg.listen_host}:{cfg.listen_port} "
               f"admin auth {auth}")
-        for w in cfg.warnings():
-            print(f"warning: {w}")
+        errors, warnings = _validate(cfg, args.offline)
+        for warning in cfg.warnings() + warnings:
+            print(f"  warning: {warning}")
+        for error in errors:
+            print(f"  error: {error}", file=sys.stderr)
+        if errors:
+            print(f"fail: {len(errors)} error(s) in {config_path}", file=sys.stderr)
+            return 2
         return 0
 
     if args.command == "serve":
-        Wrap(load_config(config_path)).serve()
+        cfg = load_config(config_path)
+        # Static only: an LM Studio outage must not stop the wrapper from
+        # serving the backends it does own. Live problems are reported by the
+        # management API and by check-config.
+        errors, warnings = lmstudio.validate(cfg)
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        if errors:
+            for error in errors:
+                print(f"error: {error}", file=sys.stderr)
+            print(f"fail: {len(errors)} error(s) in {config_path}", file=sys.stderr)
+            return 2
+        Wrap(cfg).serve()
         return 0
 
     if os.name != "nt":

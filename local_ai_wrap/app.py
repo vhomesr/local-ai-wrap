@@ -16,9 +16,21 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import lmstudio
+
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate",
               "proxy-authorization", "te", "trailer", "transfer-encoding",
               "upgrade", "host", "content-length"}
+
+KIND_SERVICE = "service"
+KIND_COMMAND = "command"
+KIND_LMSTUDIO = "lmstudio"
+KINDS = {KIND_SERVICE, KIND_COMMAND, KIND_LMSTUDIO}
+# The wrapper owns the process for these; an lmstudio backend's process belongs
+# to LM Studio's supervisor, so it is observed and proxied but never started,
+# stopped or reaped here (docs/LMSTUDIO.md).
+MANAGED_KINDS = {KIND_SERVICE, KIND_COMMAND}
+LMSTUDIO_HEALTH = "/api/v0/models"
 
 
 class ConfigError(ValueError):
@@ -36,6 +48,10 @@ class Backend:
     start_timeout_s: float = 180.0
     models: list[str] = field(default_factory=list)
     default: bool = False
+    kind: str = KIND_COMMAND
+    # lmstudio backends (docs/LMSTUDIO.md): desired state, not process control.
+    resident: str = lmstudio.RESIDENT_AUTO
+    identifier: str = ""
 
     # runtime state
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -50,6 +66,11 @@ class Backend:
     def parsed(self):
         return urllib.parse.urlparse(self.base_url)
 
+    @property
+    def managed(self) -> bool:
+        """False when some other supervisor owns this backend's lifecycle."""
+        return self.kind in MANAGED_KINDS
+
 
 @dataclass
 class Config:
@@ -59,6 +80,7 @@ class Config:
     admin_auth: bool = False
     admin_token: str | None = None
     backends: list[Backend] = field(default_factory=list)
+    lmstudio: lmstudio.LmsRuntime | None = None
 
     @property
     def admin_required(self) -> bool:
@@ -95,9 +117,14 @@ class Config:
 
 
 _BACKEND_KEYS = {"name", "base_url", "service_name", "command", "health_path",
-                 "idle_timeout_s", "start_timeout_s", "models", "default"}
+                 "idle_timeout_s", "start_timeout_s", "models", "default",
+                 "kind", "resident", "identifier"}
 _TOP_KEYS = {"listen_host", "listen_port", "log_path", "admin_auth",
-             "admin_token", "backends"}
+             "admin_token", "backends", "runtime"}
+# Only these keys may appear on an lmstudio backend in this build: a key is
+# accepted only when this build actually reads it, so a config copied out of
+# the design doc fails at check-config instead of silently doing nothing.
+_LMSTUDIO_ONLY_KEYS = {"service_name", "command", "start_timeout_s"}
 
 
 def load_config(path: str | Path) -> Config:
@@ -119,10 +146,19 @@ def load_config(path: str | Path) -> Config:
             "admin_token is set but admin_auth = false: the token would be "
             "ignored and /wrap/* left open. Set admin_auth = true to enforce "
             "it, or remove admin_token.")
+    table = (raw.get("runtime") or {}).get("lmstudio")
+    if raw.get("runtime") is not None and not isinstance(raw["runtime"], dict):
+        raise ConfigError("[runtime] must be a table containing lmstudio")
+    if table is not None:
+        try:
+            cfg.lmstudio = lmstudio.runtime_from_config(table)
+        except ValueError as e:
+            raise ConfigError(str(e)) from None
     entries = raw.get("backends") or []
     if not entries:
         raise ConfigError("config must define at least one [[backends]] entry")
     seen = set()
+    claimed: dict[str, str] = {}
     for e in entries:
         unknown = set(e) - _BACKEND_KEYS
         if unknown:
@@ -132,22 +168,63 @@ def load_config(path: str | Path) -> Config:
         if e["name"] in seen:
             raise ConfigError(f"duplicate backend name {e['name']!r}")
         seen.add(e["name"])
-        if bool(e.get("service_name")) == bool(e.get("command")):
+        kind = _resolve_kind(e)
+        if kind == KIND_LMSTUDIO:
+            forbidden = sorted(set(e) & _LMSTUDIO_ONLY_KEYS)
+            if forbidden:
+                raise ConfigError(
+                    f"backend {e['name']!r}: kind = \"lmstudio\" backends are not "
+                    f"processes the wrapper owns, so {forbidden} are not allowed")
+        elif bool(e.get("service_name")) == bool(e.get("command")):
             raise ConfigError(
-                f"backend {e['name']!r}: exactly one of service_name/command required")
-        cfg.backends.append(Backend(
+                f"backend {e['name']!r}: exactly one of service_name/command "
+                "required (or kind = \"lmstudio\")")
+        health_path = e.get("health_path")
+        if health_path is None:
+            health_path = LMSTUDIO_HEALTH if kind == KIND_LMSTUDIO else "/health"
+        backend = Backend(
             name=e["name"], base_url=e["base_url"].rstrip("/"),
             service_name=e.get("service_name"), command=e.get("command"),
-            health_path=e.get("health_path", "/health"),
+            health_path=health_path,
             idle_timeout_s=float(e.get("idle_timeout_s", 900)),
             start_timeout_s=float(e.get("start_timeout_s", 180)),
             models=list(e.get("models", [])), default=bool(e.get("default", False)),
-        ))
+            kind=kind,
+            resident=str(e.get("resident", lmstudio.RESIDENT_AUTO)),
+            identifier=str(e.get("identifier") or f"wrap-{e['name']}"),
+        )
+        for model in backend.models:
+            if model in claimed:
+                # Not cosmetic: two backends claiming one model is the
+                # double-start bug in config form, and routing would silently
+                # prefer the first.
+                raise ConfigError(
+                    f"model {model!r} is claimed by backends {claimed[model]!r} "
+                    f"and {backend.name!r}; one model, one owner")
+            claimed[model] = backend.name
+        cfg.backends.append(backend)
     if len(cfg.backends) > 1 and not any(b.default for b in cfg.backends):
         raise ConfigError("multiple backends: mark one default = true")
     if sum(b.default for b in cfg.backends) > 1:
         raise ConfigError("only one backend may be default")
     return cfg
+
+
+def _resolve_kind(e: dict) -> str:
+    """kind is inferred from the keys present, so existing configs are unchanged."""
+    explicit = e.get("kind")
+    if explicit is not None:
+        if explicit not in KINDS:
+            raise ConfigError(f"backend {e['name']!r}: kind = {explicit!r} must be "
+                              f"one of {sorted(KINDS)}")
+        return str(explicit)
+    if e.get("service_name"):
+        return KIND_SERVICE
+    if e.get("command"):
+        return KIND_COMMAND
+    raise ConfigError(
+        f"backend {e['name']!r}: exactly one of service_name/command required "
+        '(or kind = "lmstudio")')
 
 
 # --- memory pressure -------------------------------------------------------
@@ -224,6 +301,11 @@ def backend_healthy(b: Backend, timeout: float = 2.0) -> bool:
 
 def ensure_started(b: Backend) -> None:
     """Start backend if needed and wait for health. Raises RuntimeError."""
+    if not b.managed:
+        raise RuntimeError(
+            f"backend {b.name}: kind = {b.kind!r} is owned by LM Studio's "
+            "supervisor; this build observes and proxies it but never starts it "
+            "(docs/LMSTUDIO.md phase 1)")
     with b.lock:
         if backend_healthy(b):
             b.last_activity = time.time()
@@ -251,7 +333,28 @@ def ensure_started(b: Backend) -> None:
         raise RuntimeError(f"backend {b.name}: {b.last_error}")
 
 
+def ensure_available(b: Backend) -> None:
+    """Reach an answerable state, or raise RuntimeError naming the stage.
+
+    Managed backends are started here. An lmstudio backend is only checked:
+    starting it is phase 2, and a clear 502 beats a hang either way.
+    """
+    if b.managed:
+        ensure_started(b)
+        return
+    if not backend_healthy(b):
+        raise RuntimeError(
+            f"backend {b.name}: LM Studio's REST server is not answering "
+            f"{b.health_path} on {b.base_url}; this build does not start it "
+            "(docs/LMSTUDIO.md phase 1)")
+
+
 def stop_backend(b: Backend) -> None:
+    if not b.managed:
+        raise RuntimeError(
+            f"backend {b.name}: kind = {b.kind!r} is owned by LM Studio's "
+            "supervisor; the wrapper does not stop what it did not start "
+            "(docs/LMSTUDIO.md)")
     with b.lock:
         if b.service_name:
             _sc("stop", b.service_name)
@@ -266,16 +369,26 @@ def stop_backend(b: Backend) -> None:
 
 
 def backend_state(b: Backend) -> dict:
+    if b.managed:
+        service_state_value = (service_state(b.service_name) if b.service_name else
+                               ("running" if b.process and b.process.poll() is None
+                                else "stopped"))
+    else:
+        # No process of ours: LM Studio's supervisor decides, and /wrap/runtime
+        # is where that truth is reported.
+        service_state_value = None
     return {
-        "name": b.name, "base_url": b.base_url,
+        "name": b.name, "base_url": b.base_url, "kind": b.kind,
+        "managed": b.managed,
         "service_name": b.service_name,
-        "service_state": service_state(b.service_name) if b.service_name else
-            ("running" if b.process and b.process.poll() is None else "stopped"),
+        "service_state": service_state_value,
         "healthy": backend_healthy(b, timeout=1.0),
         "in_flight": b.in_flight, "requests": b.requests,
         "idle_timeout_s": b.idle_timeout_s,
         "idle_for_s": round(time.time() - b.last_activity, 1) if b.last_activity else None,
         "last_error": b.last_error, "models": b.models, "default": b.default,
+        "resident": b.resident if b.kind == KIND_LMSTUDIO else None,
+        "identifier": b.identifier if b.kind == KIND_LMSTUDIO else None,
     }
 
 
@@ -330,17 +443,79 @@ def extract_metrics(payload: bytes) -> dict:
 # --- HTTP server -----------------------------------------------------------
 
 class Wrap:
-    def __init__(self, cfg: Config, reaper_interval_s: float = 10.0):
+    def __init__(self, cfg: Config, reaper_interval_s: float = 10.0,
+                 lms: lmstudio.LmsClient | None = None,
+                 snapshot_ttl_s: float = 2.0, policy_ttl_s: float = 20.0):
         self.cfg = cfg
         self.log = MetricsLog(cfg.log_path)
         self.started_at = time.time()
         self.reaper_interval_s = reaper_interval_s
+        self.snapshot_ttl_s = snapshot_ttl_s
+        self.policy_ttl_s = policy_ttl_s
         self._reaper_stop = threading.Event()
+        self._lms = lms
+        self._snapshot: lmstudio.Observation | None = None
+        self._snapshot_at = 0.0
+        self._snapshot_lock = threading.Lock()
+
+    # -- LM Studio observation (read-only; None when not configured)
+    def lmstudio_client(self) -> lmstudio.LmsClient | None:
+        if self.cfg.lmstudio is None:
+            return None
+        if self._lms is None:
+            self._lms = lmstudio.LmsClient(self.cfg.lmstudio)
+        return self._lms
+
+    def lmstudio_snapshot(self, refresh: bool = False,
+                          ttl: float | None = None) -> lmstudio.Observation | None:
+        """One cached snapshot per snapshot_ttl_s.
+
+        Discovery means spawning `lms`; a dashboard polling /wrap/models must
+        not turn each poll into four subprocesses. A probe failure is data, not
+        an exception -- the proxy keeps serving the other backends.
+
+        The admission check asks for a longer ttl than the readout: refusing a
+        request on stale facts is fine at 20 s, and re-probing every two seconds
+        under load would be the wrapper's own version of a stampede.
+        """
+        rt = self.cfg.lmstudio
+        if rt is None:
+            return None
+        window = self.snapshot_ttl_s if ttl is None else ttl
+        now = time.time()
+        with self._snapshot_lock:
+            if self._snapshot is not None and not refresh and now - self._snapshot_at < window:
+                return self._snapshot
+            client = self.lmstudio_client()
+            try:
+                self._snapshot = lmstudio.observe(rt, client)
+            except Exception as e:  # a probe failure is data, never a 500
+                self._snapshot = lmstudio.Observation(
+                    errors=[f"{type(e).__name__}: {e}"])
+            self._snapshot_at = now
+            return self._snapshot
+
+    def route_refusal(self, b: Backend, model: str | None) -> str | None:
+        """Why this request cannot be served, or None to let it through.
+
+        Uses the cached observation only when it is recent enough; the point is
+        to name a doomed load before the client waits for it, not to make every
+        request pay for a probe.
+        """
+        rt = self.cfg.lmstudio
+        if rt is None or b.kind != KIND_LMSTUDIO or not model:
+            return None
+        obs = self.lmstudio_snapshot(ttl=self.policy_ttl_s)
+        if obs is None or not obs.probed:
+            return None      # cannot tell is not a reason to refuse
+        return lmstudio.route_refusal(rt, b, model, obs)
 
     def reaper(self):
         while not self._reaper_stop.wait(self.reaper_interval_s):
             now = time.time()
             for b in self.cfg.backends:
+                if not b.managed:
+                    continue     # LM Studio owns that lifecycle (docs/LMSTUDIO.md)
                 if (b.idle_timeout_s > 0 and b.in_flight == 0
                         and b.last_activity
                         and now - b.last_activity > b.idle_timeout_s
@@ -398,7 +573,7 @@ def make_handler(wrap: Wrap):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if path.startswith("/wrap/"):
-                return self._management(method, path)
+                return self._management(method, path, parsed.query)
             backend, upstream_path = None, path
             if path.startswith("/b/"):
                 _, _, rest = path.partition("/b/")
@@ -423,7 +598,7 @@ def make_handler(wrap: Wrap):
                     pass
             self._proxy(method, backend, upstream_path, parsed.query, body, model)
 
-        def _management(self, method, path):
+        def _management(self, method, path, query=""):
             if not self._admin_ok():
                 return self._send_json(401, {"error": "admin token required"})
             if method == "GET" and path == "/wrap/state":
@@ -433,12 +608,26 @@ def make_handler(wrap: Wrap):
                     "memory": memory_pressure()})
             if method == "GET" and path == "/wrap/health":
                 return self._send_json(200, {"status": "ok"})
+            if method == "GET" and path in ("/wrap/models", "/wrap/runtime"):
+                refresh = urllib.parse.parse_qs(query).get("refresh") == ["1"]
+                obs = wrap.lmstudio_snapshot(refresh)
+                view = (lmstudio.models_view(cfg, obs) if path == "/wrap/models"
+                        else lmstudio.runtime_view(cfg, obs))
+                return self._send_json(200, view)
             parts = path.strip("/").split("/")
             if (method == "POST" and len(parts) == 4 and parts[:2] == ["wrap", "services"]
                     and parts[3] in ("start", "stop", "restart")):
                 b = cfg.backend_named(parts[2])
                 if b is None:
                     return self._send_json(404, {"error": f"unknown backend {parts[2]!r}"})
+                if not b.managed:
+                    # Honest refusal rather than a half-action: LM Studio owns
+                    # this lifecycle, and /wrap/services cannot mean "unload".
+                    return self._send_json(501, {
+                        "error": f"backend {b.name!r} is kind = {b.kind!r}: its "
+                                 "lifecycle belongs to LM Studio's supervisor, not "
+                                 "to the wrapper (docs/LMSTUDIO.md)",
+                        "backend": b.name})
                 try:
                     if parts[3] in ("stop", "restart"):
                         stop_backend(b)
@@ -455,13 +644,24 @@ def make_handler(wrap: Wrap):
                       "method": method, "path": path, "status": None,
                       "latency_s": None, "ttft_s": None, "error": None}
             try:
-                ensure_started(b)
+                ensure_available(b)
             except RuntimeError as e:
                 record.update(status=502, error=str(e),
                               latency_s=round(time.time() - started, 3),
                               memory=memory_pressure())
                 wrap.log.write(record)
                 return self._send_json(502, {"error": str(e), "backend": b.name})
+            refusal = wrap.route_refusal(b, model)
+            if refusal:
+                # The client asked for something this engine cannot run; saying
+                # so now is cheaper than a load that fails after connecting.
+                # Health comes first: with no server answering, the model
+                # question is moot and "not in the store" would mislead.
+                record.update(status=503, error=refusal,
+                              latency_s=round(time.time() - started, 3),
+                              memory=memory_pressure())
+                wrap.log.write(record)
+                return self._send_json(503, {"error": refusal, "backend": b.name})
             b.in_flight += 1; b.requests += 1; b.last_activity = time.time()
             tail = bytearray()
             try:

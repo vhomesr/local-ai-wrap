@@ -36,3 +36,43 @@ models = ["strata-qwen4"]
 # health_path = "/health"
 # idle_timeout_s = 600
 # models = ["gemma-4-e2b"]
+
+# --- LM Studio as a managed backend (docs/LMSTUDIO.md) ----------------------
+# A third kind of backend, for an engine whose lifecycle belongs to somebody
+# else's supervisor. The wrapper owns which model is resident and when it
+# sleeps; LM Studio owns the daemon, the engine packs and its own settings.
+# Phase 1 observes and validates only: it loads, unloads and starts nothing.
+#
+# BEGIN LMSTUDIO EXAMPLE
+# [runtime.lmstudio]
+# bin  = "C:/Users/you/.lmstudio/bin/lms.exe"
+# home = "C:/Users/you/.lmstudio"
+# supervisor        = "auto"     # auto | external | llmster
+# require_is_daemon = false      # true => refuse a supervisor hosted by the GUI
+# server_port       = 1234
+# jit               = "require_off"  # a client request must not be able to load
+# engine            = "latest-cuda"  # or "llama.cpp-win-x86_64-nvidia-cuda12-avx2"
+# cuda_family       = "auto"     # auto | cpu | vulkan | 11 | 12 | 13
+# engine_drift      = "reload"   # reload | refuse | ignore (acted on in phase 3)
+# # Architectures no installed llama.cpp pack implements. Models that have them
+# # are refused here at check-config instead of failing at load time, because an
+# # unimplemented architecture fails -- it does not degrade.
+# excluded_archs = ["strata-ple", "qwen4exp", "dflash"]
+# model_roots = ["C:/Software/LMStudio/models"]   # extra places to find .gguf
+#
+# [runtime.lmstudio.load]
+# context_length = 8192
+#
+# [[backends]]
+# kind = "lmstudio"
+# name = "lmstudio"
+# base_url = "http://127.0.0.1:1234"
+# health_path = "/api/v0/models"     # LM Studio's REST API has no /health
+# models = ["qwen3-4b-instruct-2507"]
+# resident = "auto"                  # desired state: the last model requested
+# idle_timeout_s = 900               # becomes --ttl on load (phase 2)
+# identifier = "wrap-lmstudio"       # one identifier per backend, always
+# END LMSTUDIO EXAMPLE
+#
+# Uncomment both halves together: a kind = "lmstudio" backend without a
+# [runtime.lmstudio] table is a config error, and check-config says so.

@@ -22,6 +22,9 @@ Point clients at `http://<host>:8090/v1/...` instead of the backend port.
 Model field routes to a backend (`models` in config); `/b/<name>/v1/...`
 forces one.
 
+`check-config` runs static rules always, and rules that need LM Studio when
+`lms` is present; `--offline` forces static-only, which is what CI runs.
+
 Install the wrapper itself as a service (needs `pip install pywin32`,
 otherwise install prints the NSSM equivalent):
 
@@ -35,8 +38,25 @@ python -m local_ai_wrap uninstall
 ```text
 GET  /wrap/health
 GET  /wrap/state                          backends, in-flight, idle, memory
+GET  /wrap/models                         every model, whichever backend owns it
+GET  /wrap/runtime                        LM Studio supervisor, engine, server
 POST /wrap/services/<name>/start|stop|restart
 ```
+
+`/wrap/models` merges the wrapper's routing table with LM Studio's own index,
+so a model that is downloaded but claimed by nobody, or claimed by a backend
+whose engine cannot run it, is visible instead of silently unreachable.
+`/wrap/runtime` reports what LM Studio says about itself -- supervisor mode and
+version, the selected engine pack versus the policy, the REST server's port,
+and anything loaded outside the wrapper. Both are read-only, both are gated by
+the same `admin_auth` switch as the rest of `/wrap/`, and neither can change
+anything: discovery costs one `lms` call per `snapshot_ttl_s`, not per request.
+What LM Studio owns and what the wrapper owns -- and why the wrapper never
+starts or stops an `lmstudio` backend -- is in
+[docs/LMSTUDIO.md](docs/LMSTUDIO.md).
+
+Asking to start or stop a backend the wrapper does not own is a 501 with a
+reason, not a 404 and not a silent success.
 
 Management routes are **unauthenticated by default** (`admin_auth = false`).
 On a trusted LAN a shared secret buys little, and handing it out is the
