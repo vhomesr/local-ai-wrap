@@ -1008,6 +1008,9 @@ def observe(rt: LmsRuntime, client: LmsClient) -> Observation:
         obs.errors.append(str(e))
         return with_engines()
     if not obs.running:
+        if rt.catalog_source == "api":
+            obs.errors.append(
+                "catalog_source = 'api' but LM Studio's supervisor is stopped")
         return with_engines()            # do not wake the daemon for ls/ps/server
     for label, probe in (("ps", client.ps),
                          ("server status", client.server_status),

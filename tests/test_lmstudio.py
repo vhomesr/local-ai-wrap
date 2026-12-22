@@ -592,6 +592,16 @@ def test_catalog_source_api_does_not_fall_back_or_wake_server_when_stopped():
     assert "api models" not in client.calls and "ls" not in client.calls
 
 
+def test_catalog_source_api_reports_stopped_supervisor_without_spawning_lms(tmp_path):
+    argv = make_stub(tmp_path, {"daemon status": DAEMON_DOWN, "ls": [ls_record()]})
+    rt = LmsRuntime(home=str(make_home(tmp_path)), catalog_source="api")
+    obs = observe(rt, LmsClient(rt, argv=argv))
+    assert obs.catalog_source is None and obs.store == []
+    assert any("supervisor is stopped" in e for e in obs.errors)
+    calls = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+    assert calls == ["daemon status"]
+
+
 # --- engine policy (pure) ---------------------------------------------------
 
 def test_best_engine_ranks_latest_cuda_first():
