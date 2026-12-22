@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import lmstudio
+from . import discovery, lmstudio
 from .app import ConfigError, Wrap, load_config
 
 SERVICE_NAME = "local-ai-wrap"
@@ -18,17 +18,21 @@ def _validate(cfg, offline: bool) -> tuple[list[str], list[str]]:
 
     The live rules need `lms`, so on a machine without LM Studio -- or in CI --
     they are skipped with a note instead of failing: check-config must stay
-    usable as a pure config check.
+    usable as a pure config check. Discovery rules are static by nature (the live
+    half is what /wrap/models reports), so they always run.
     """
+    extra = discovery.validate(cfg)
     if cfg.lmstudio is None:
-        return lmstudio.validate(cfg)
+        errors, warnings = lmstudio.validate(cfg)
+        return errors, warnings + extra
     rt = cfg.lmstudio
     if offline:
         errors, warnings = lmstudio.validate(cfg)
-        return errors, warnings + ["live checks skipped (--offline)"]
+        return errors, warnings + extra + ["live checks skipped (--offline)"]
     if not Path(rt.bin).exists():
         errors, warnings = lmstudio.validate(cfg)
-        return errors, warnings + [f"lmstudio not probed: no lms binary at {rt.bin}"]
+        return (errors,
+                warnings + extra + [f"lmstudio not probed: no lms binary at {rt.bin}"])
     obs = lmstudio.observe(rt, lmstudio.LmsClient(rt))
     errors, warnings = lmstudio.validate(cfg, obs)
     if obs.probed:
@@ -53,7 +57,7 @@ def _validate(cfg, offline: bool) -> tuple[list[str], list[str]]:
               f" [server_ownership={rt.server_ownership}], "
               f"jit={'on' if obs.settings.get('justInTimeModelLoading') else 'off'}, "
               f"store={len(obs.store)} loaded={len(obs.loaded)}")
-    return errors, warnings
+    return errors, warnings + extra
 
 
 def _mode(obs) -> str:
@@ -77,6 +81,13 @@ def main(argv=None) -> int:
         print(f"ok: {len(cfg.backends)} backend(s) "
               f"{[b.name for b in cfg.backends]} listen {cfg.listen_host}:{cfg.listen_port} "
               f"admin auth {auth}")
+        # Consumer GET /v1/models is assembled from these, so the line that says
+        # what will be listed is the one worth having in front of an operator
+        # before a client starts asking for namespaced IDs that are not there.
+        print("  discovery: "
+              f"ttl={cfg.discovery.ttl_s}s timeout={cfg.discovery.timeout_s}s "
+              + ", ".join(f"{b.name}[{b.namespace}]={b.discovery}"
+                          for b in cfg.backends))
         errors, warnings = _validate(cfg, args.offline)
         for warning in cfg.warnings() + warnings:
             print(f"  warning: {warning}")
@@ -93,6 +104,7 @@ def main(argv=None) -> int:
         # serving the backends it does own. Live problems are reported by the
         # management API and by check-config.
         errors, warnings = lmstudio.validate(cfg)
+        warnings = warnings + discovery.validate(cfg)
         for warning in warnings:
             print(f"warning: {warning}", file=sys.stderr)
         if errors:

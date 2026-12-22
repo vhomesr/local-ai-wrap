@@ -1,7 +1,8 @@
 # local-ai-wrap design
 
-The detailed consumer discovery contract and implementation handover is in
-[DISCOVERY_PROXY.md](DISCOVERY_PROXY.md).
+The consumer discovery contract, its config schema and its acceptance tests are
+in [DISCOVERY_PROXY.md](DISCOVERY_PROXY.md); LM Studio's owned-versus-observed
+boundary is in [LMSTUDIO.md](LMSTUDIO.md).
 
 Thin front-end/passthrough in front of local inference services
 (PolyStrata, Strata, llama.cpp, ...). One always-on lightweight service;
@@ -29,29 +30,48 @@ heavy inference services run only while in demand.
 - **Backends are config, not code.** Each `[[backends]]` entry: name,
   `base_url`, health path, and either `service_name` (Windows service,
   controlled via `sc.exe`) or `command` (argv list, spawned/terminated).
-  `models` lists model names routed to it; `default = true` catches
-  unknown/absent model fields. Route prefix `/b/<name>/...` forces a
-  backend regardless of model.
+  `models` lists the backend-native names routed to it -- now compatibility
+  aliases, since the live catalogs are what make a model addressable -- and
+  `namespace` is the prefix those names carry in consumer discovery (defaults to
+  `name`). `default = true` catches only an absent model field or a plain name
+  no backend claims: a namespaced ID is never quietly sent to the default
+  backend. Route prefix `/b/<name>/...` forces a backend regardless of model,
+  and strips its own namespace from the ID it forwards.
   A third kind, `kind = "lmstudio"`, owns no process at all: the supervisor
   belongs to LM Studio, which the wrapper never starts, stops or kills. What
   it does own, when asked to, is the REST server and which model is resident
   ([LMSTUDIO.md](LMSTUDIO.md)).
 - **Passthrough is transparent.** Method, path, query, headers (minus
   hop-by-hop), body forwarded as-is; status/headers/body streamed back.
-  The wrapper never rewrites inference payloads. It only *reads* the
-  response tail for metrics when it is JSON/SSE. Model discovery is the
-  exception: consumer `GET /v1/models` should query backend catalogs live,
-  apply backend namespaces, and return a consolidated list of models reachable
-  through the proxy. This JIT discovery adapter is not implemented yet; today
-  `/v1/models` is forwarded unchanged. `/wrap/models` remains a separate
-  management readout.
+  The wrapper never rewrites inference payloads, with one exception that
+  namespacing forces: it may replace the *value* of the top-level `model`
+  string with that model's backend-native ID (see
+  [DISCOVERY_PROXY.md](DISCOVERY_PROXY.md)). That edit is a byte splice of the
+  one value, so every other byte -- spacing, escapes, key order, nested `model`
+  keys -- is the client's own. It only *reads* the response tail for metrics
+  when it is JSON/SSE.
+- **Consumer model discovery is the wrapper's own answer.** `GET /v1/models`
+  asks every backend's own catalog adapter (OpenAI-compatible model list, or
+  LM Studio's `/api/v1/models` with `lms ls --json` as fallback), namespaces the
+  results as `<namespace>/<backend-native ID>`, and returns one consolidated
+  OpenAI-shaped list. Listing and routing share one implementation, so any ID a
+  client discovers resolves back to the same `(backend, native ID)` pair; the
+  wrapper never loads a model or starts a backend to list it, and never exposes
+  backend paths or metadata in that response. Answers are cached per backend for
+  `[discovery].ttl_s`, and `refresh=1` is honoured only on `/wrap/models`, the
+  richer management readout that carries residency, TTL and provenance.
 - **Metrics JSONL, append-only.** One line per proxied request:
-  timestamps, backend, model, path, status, latency, ttft (first byte),
-  prompt/completion tokens, pp/tg tok/s and draft acceptance when the
-  backend reports them (llama.cpp `timings`, OpenAI `usage`), and memory
-  pressure sampled at request end (system RAM available/commit via
-  Win32 `GlobalMemoryStatusEx`, VRAM via `nvidia-smi` when present).
-  Fields that a backend does not report are null, never invented.
+  timestamps, backend, model (the ID the client asked for), `native_model` (the
+  backend's own ID, only when it differs), `route` (how it was chosen:
+  `alias`/`namespaced`/`native`/`default`/`pinned`/`refused`), path, status,
+  latency, ttft (first byte), prompt/completion tokens, pp/tg tok/s and draft
+  acceptance when the backend reports them (llama.cpp `timings`, OpenAI
+  `usage`), and memory pressure sampled at request end (system RAM
+  available/commit via Win32 `GlobalMemoryStatusEx`, VRAM via `nvidia-smi` when
+  present). Fields that a backend does not report are null, never invented.
+  Discovery adds two event kinds: `discovery` (one per backend probe: source,
+  provenance, endpoint, count, latency, error) and `models` (one per consumer
+  `GET /v1/models`, with the per-backend provenance it served).
 - **Management API under `/wrap/`.** `GET /wrap/state`,
   `GET /wrap/health`, `GET /wrap/models` (every model, whichever backend
   owns it), `GET /wrap/runtime` (what the runtime reports about itself),

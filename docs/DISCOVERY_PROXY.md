@@ -1,4 +1,4 @@
-# Discovery proxy: developer handover
+# Discovery proxy: consumer model discovery
 
 ## Purpose
 
@@ -16,26 +16,33 @@ through the proxy.
 
 Inference remains transparent: after resolving the public model ID to a backend
 and its native model ID, the request and response are forwarded without the
-wrapper redefining model behavior.
+wrapper redefining model behavior. The one edit is the routing identity itself
+-- the value of the top-level `model` string is replaced with the backend-native
+ID, as a byte splice that leaves every other byte of the client's payload
+untouched.
 
-## Status at handover
+## Status
 
-The target discovery proxy described here is **not implemented yet**.
+Implemented in `local_ai_wrap/discovery.py`, wired through `app.py`; the
+acceptance tests below are `tests/test_discovery.py` (one test per criterion,
+asserted over real sockets rather than monkeypatched clients).
 
-Today:
+What this replaced:
 
-- routing is primarily the static `models = [...]` list on each backend;
-- a request with an unclaimed model falls through to the configured default
-  backend (or the first backend);
-- consumer `GET /v1/models` is forwarded to one selected backend;
-- `/wrap/models` is an operator readout that merges static routing with the
-  observed LM Studio catalog;
-- LM Studio catalog observation is implemented and configurable:
-  `catalog_source = "api" | "cli" | "auto"`.
+- routing was only the static `models = [...]` list on each backend; it is now a
+  compatibility alias layer over a live index (still authoritative for the names
+  it declares, and still the answer for an unqualified unknown name);
+- consumer `GET /v1/models` was forwarded to one selected backend; it is now the
+  wrapper's own consolidated list, while `/b/<name>/v1/models` stays
+  passthrough;
+- `/wrap/models` merged static routing with the observed LM Studio catalog; it
+  now also carries the per-backend discovery provenance, and every routed and
+  unrouted row states the `public_id` a client must send.
 
-The implementation task is to turn consumer `GET /v1/models` into the live,
-namespaced aggregation described below, and use the same resolved index for
-model-based routing.
+`catalog_source = "api" | "cli" | "auto"` remains the single LM Studio catalog
+authority: discovery reuses the same cached observation rather than adding a
+third path. The config syntax the open items below asked for is recorded in
+[Config schema as implemented](#config-schema-as-implemented).
 
 ## Settled boundaries
 
@@ -98,10 +105,10 @@ The canonical public identity is:
 <backend namespace>/<backend-native model ID>
 ```
 
-The backend `name` is the namespace unless configuration supplies a separate
-namespace key when that feature is implemented. The native ID is preserved
-verbatim after the namespace separator, including any slashes it already
-contains:
+The backend `name` is the namespace unless configuration supplies `namespace`
+(see [Config schema as implemented](#config-schema-as-implemented)). The native
+ID is preserved verbatim after the namespace separator, including any slashes it
+already contains:
 
 ```text
 lmstudio/qwen/qwen3.6-35b-a3b
@@ -159,9 +166,12 @@ minimum:
 - `object = "model"`;
 - backend namespace in `owned_by`.
 
-Optional extensions can carry the backend-native record, but they must remain
-clearly backend-sourced and must not overwrite the standard fields with invented
-values.
+The consumer response carries those three fields and nothing else. The optional
+extension of carrying the backend-native record is deliberately *not* taken:
+LM Studio's rows include relative model paths and engine details, and a client
+choosing a model ID has no business seeing them -- so the native record is kept
+untouched in the wrapper (`DiscoveredModel.metadata`) and surfaced only through
+`/wrap/models`, which is admin-gated and answers control-plane questions.
 
 In particular:
 
@@ -190,9 +200,10 @@ Authority for the full catalog:
 lists resident models only and was observed returning an empty list while 14+
 models existed in the store.
 
-`catalog_source` currently controls LM Studio observation for `/wrap/models`.
-The discovery implementation should reuse this adapter rather than create a
-third LM Studio catalog path.
+`catalog_source` is the LM Studio catalog authority for both `/wrap/models` and
+consumer discovery: discovery reuses the same cached observation, so LM Studio
+has one catalog path and the two views cannot disagree about what the store
+holds.
 
 Catalog discovery must not load a model. Starting or observing the REST server
 is lifecycle policy, not model residency. In `auto`, the existing behavior
@@ -257,9 +268,11 @@ Partial failure policy must be explicit in the response/telemetry:
 - one backend failing discovery must not erase healthy backends;
 - do not invent an empty successful catalog for the failed backend;
 - log backend, endpoint, latency and error;
-- decide before implementation whether consumer `/v1/models` exposes partial
-  errors in an extension field or only through management/metrics. Standard
-  OpenAI clients may reject nonstandard top-level fields.
+- consumer `/v1/models` exposes no partial-error field: standard OpenAI clients
+  may reject nonstandard top-level fields, so partial-failure detail is reported
+  through `/wrap/models` and the metrics log instead. The consumer still gets an
+  honest list -- a failed backend's declared routes appear labelled `configured`,
+  never as a live catalog, and never as an empty success.
 
 ## Separation from `/wrap/models`
 
@@ -313,21 +326,36 @@ authority.
 
 ## Implementation plan
 
-1. Add backend discovery configuration and a namespace field with fail-closed
-   validation.
-2. Define a normalized internal `DiscoveredModel` carrying backend, namespace,
-   native ID, public ID, provenance and untouched native metadata.
-3. Implement adapters:
-   - LM Studio catalog adapter by reusing existing API/CLI observation;
-   - OpenAI-compatible service adapter;
-   - configured-only fallback for backends with no adapter.
-4. Add per-backend cached, single-flight live discovery.
-5. Intercept only wrapper `GET /v1/models` and return the consolidated list.
+As shipped; each step names where it landed.
+
+1. Backend discovery configuration and a namespace field with fail-closed
+   validation -- `app.py` `Backend`/`load_config` (`_resolve_discovery_mode`,
+   `_resolve_discovery_path`, `_resolve_discovery_start`, `_validate_namespaces`)
+   and `discovery.valid_namespace`/`settings_from_config`.
+2. A normalized internal `DiscoveredModel` carrying backend, namespace, native
+   ID, public ID, provenance and untouched native metadata --
+   `discovery.DiscoveredModel`, with `public_id`/`split_public_id` as the only
+   places the composition and its inverse live.
+3. Adapters -- `discovery.http_model_list` (OpenAI-compatible),
+   `discovery._lmstudio_rows` (reusing `lmstudio.observe`, so the LM Studio
+   catalog has one path), and `_configured_catalog` for declared routes.
+4. Per-backend cached, single-flight live discovery -- `discovery._Cache` and
+   `DiscoveryService.catalog`, whose TTL check is re-read inside the per-backend
+   lock so concurrent misses queue behind one probe.
+5. Intercept only wrapper `GET /v1/models` and return the consolidated list --
+   `app.py` `_dispatch`/`_consumer_models`; `/b/<name>/v1/models` untouched.
 6. Resolve namespaced IDs for inference and translate only the model ID sent
-   upstream.
-7. Make static aliases and dynamic namespaced routes coexist without ambiguity.
-8. Add management provenance/staleness to `/wrap/models`.
-9. Update metrics with discovery source, latency, cache status and failures.
+   upstream -- `ModelIndex.resolve`/`resolve_pinned`, and `translate_model_id`,
+   which splices the one string value rather than re-serialising the body.
+7. Static aliases and dynamic namespaced routes coexisting without ambiguity --
+   alias-first resolution order, plus the load-time refusal of a `models` entry
+   that begins with a known namespace.
+8. Management provenance/staleness on `/wrap/models` -- `discovery.report`
+   passed into `lmstudio.models_view`, which also gained `public_id` on routed
+   rows and `public_ids` on unrouted ones.
+9. Metrics with discovery source, latency, cache status and failures --
+   `event: "discovery"` per probe, `event: "models"` per consumer list, and
+   `native_model`/`route` on each request record.
 
 ## Acceptance tests
 
@@ -362,17 +390,48 @@ authority.
 - loading every discovered model to prove it works;
 - making one backend's catalog schema the identity model for all backends.
 
-## Known decisions still requiring a concrete config schema
+## Config schema as implemented
 
-The behavior above is settled. These syntax details must be chosen during
-implementation and documented in the example config:
+The syntax for those open items, chosen and shipped (see
+`local-ai-wrap.example.toml`, which is the documentation for all of it):
 
-- explicit backend namespace key and validation rules;
-- per-backend discovery endpoint/adapter syntax;
-- optional configured aliases from public IDs to native IDs;
-- backend-native per-model load override syntax;
-- partial-discovery error exposure compatible with OpenAI clients;
-- discovery cache TTL setting.
+- **`namespace`** per backend, defaulting to `name`. A separate key exists so a
+  namespace may be chosen without renaming the backend that lifecycle calls and
+  `/b/<name>/` uses. Validation is a load-time `ConfigError`: non-empty, no
+  separator, no whitespace, no `.`, and unique case-insensitively across
+  backends -- `A` and `a` as two backends would make `a/model` mean two things.
+- **`discovery`** per backend: `auto | api | configured | off`. `api` means
+  "the backend's own word only", so a failed probe yields a named `failed`
+  catalog rather than config rows dressed as live; `configured` publishes
+  `models` alone, labelled `configured`; `off` excludes the backend from the
+  list while leaving it routable. On `kind = "lmstudio"` backends `api` is
+  refused: their catalog authority is `runtime.lmstudio.catalog_source`, and a
+  second selector there would be a second answer to one question.
+- **`discovery_path`** per backend (managed kinds only, default `/v1/models`):
+  the endpoint that adapter reads. A path, not a URL -- the host comes from
+  `base_url`, or the two drift apart the first time the backend moves ports.
+  Refused on an lmstudio backend, which has no such endpoint to choose.
+- **`discovery_start_backend`** per backend (managed kinds only, default false):
+  whether a model list may start a process the wrapper owns. Refused with
+  `discovery = "off" | "configured"` (starting a backend for a catalog that will
+  never be probed), and refused outright on an lmstudio backend, because
+  discovery may not start LM Studio's REST server, let alone its supervisor.
+- **`[discovery]`** table: `ttl_s` (per-backend cache window, default 5.0) and
+  `timeout_s` (per-probe timeout, default 5.0). Both must be `> 0`; a cache that
+  never holds is the storm they exist to prevent.
+- **Partial-failure exposure**: not in the consumer response. Strict OpenAI
+  clients reject unknown top-level fields, so `/v1/models` stays exactly
+  `{"object": "list", "data": [{"id", "object", "owned_by"}]}` and the failure
+  detail -- endpoint, latency, error, provenance per backend -- goes to
+  `/wrap/models` and the metrics log (`event: "discovery"`, plus
+  `event: "models"` for the list itself). `refresh=1` follows the same split:
+  management-only.
+- **Configured aliases** stay what they were: `models = [...]`, unqualified
+  compatibility routes. An entry that begins with a known namespace is a
+  `ConfigError`, because it would be both a native ID and someone's public ID.
+- **Backend-native per-model load overrides** (`model_load`) are *not* in this
+  build: naming them was easier than choosing their semantics, so the key is
+  refused with a message pointing at the open question rather than accepted and
+  ignored. Routes/aliases, load overrides and discovered facts remain three
+  separate concepts, as required above.
 
-Do not solve these by overloading `models` with metadata. Keep routes/aliases,
-backend-native load overrides and discovered model facts as separate concepts.

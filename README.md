@@ -7,7 +7,7 @@ timeout, and JSONL-logs every request with pp/tg/acceptance/memory pressure
 when the backend reports them.
 
 Python 3.11+ stdlib only. Design decisions: [docs/DESIGN.md](docs/DESIGN.md).
-Discovery-proxy handover: [docs/DISCOVERY_PROXY.md](docs/DISCOVERY_PROXY.md).
+Consumer discovery contract: [docs/DISCOVERY_PROXY.md](docs/DISCOVERY_PROXY.md).
 
 ## Quick start (Windows)
 
@@ -20,8 +20,10 @@ python -m local_ai_wrap serve
 ```
 
 Point clients at `http://<host>:8090/v1/...` instead of the backend port.
-Model field routes to a backend (`models` in config); `/b/<name>/v1/...`
-forces one.
+`GET /v1/models` returns one consolidated, namespaced list from every backend's
+own catalog, so a client learns what it can ask for without knowing the
+topology. Model field routes to a backend (`models` in config, or the
+`<namespace>/<native ID>` form the list returns); `/b/<name>/v1/...` forces one.
 
 `check-config` runs static rules always, and rules that need LM Studio when
 `lms` is present; `--offline` forces static-only, which is what CI runs.
@@ -49,12 +51,23 @@ POST /wrap/services/<name>/start|stop|restart
 not configured for a backend, or refused by its current policy, is visible
 instead of silently unreachable.
 This is an operator/management readout, separate from consumer model discovery.
-The intended consumer `GET /v1/models` is a live aggregation: query backend
-catalogs, apply the configured namespaces, and return the consolidated list of
-models addressable through this proxy. That discovery adapter is not implemented
-yet; this build still forwards `/v1/models` unchanged. Inference requests remain
-transparent passthrough. `catalog_source` selects the LM Studio source for the
-wrapper's control-plane observation, not the consumer discovery response.
+The consumer `GET /v1/models` is the wrapper's own answer: it queries each
+backend's catalog adapter, namespaces the results as
+`<namespace>/<backend-native ID>`, and returns a standard OpenAI list -- three
+fields per model (`id`, `object`, `owned_by`), no backend paths, no wrapper
+inventions. The same index answers routing, so every ID a client discovers
+resolves back to the backend and native ID that produced it; a namespace nobody
+owns is a 404 rather than a fall through to the default backend, and a request
+whose model ID must be translated has only that one string edited, byte for
+byte. Discovery never loads a model and never starts a backend unless
+`discovery_start_backend = true` says so. Answers are cached per backend for
+`[discovery].ttl_s`; `refresh=1` re-reads on `/wrap/models` only, because a
+consumer able to bypass the cache would use it on every poll. Provenance --
+which backend answered, from which endpoint, how recently, what failed -- is on
+this readout, not the consumer response. `catalog_source` selects the LM Studio
+source for both, so the readout and the consumer list cannot disagree about what
+the store holds. Inference requests remain transparent passthrough apart from
+that one model-ID translation.
 `/wrap/runtime` reports what LM Studio says about itself -- supervisor mode and
 version, the selected engine pack versus the policy, the REST server's port,
 whether this process started it, which model is resident and for how long, and
@@ -90,10 +103,13 @@ stay open either way (the backends themselves are unauthenticated).
 
 ## Metrics log
 
-One JSON object per line in `log_path`: ts, backend, model, path, status,
-latency_s, ttft_s, prompt/completion tokens, pp_tok_s, tg_tok_s,
-draft_acceptance (null when backend doesn't report), memory pressure
-(RAM available/commit, VRAM used/total), plus `idle_stop` events.
+One JSON object per line in `log_path`: ts, backend, model (the ID the client
+sent), native_model (when the wrapper translated it), route (how the backend was
+chosen), path, status, latency_s, ttft_s, prompt/completion tokens, pp_tok_s,
+tg_tok_s, draft_acceptance (null when backend doesn't report), memory pressure
+(RAM available/commit, VRAM used/total), plus `idle_stop`, `discovery` (one per
+backend probe: source, provenance, endpoint, latency, error) and `models`
+(one per consumer `GET /v1/models`) events.
 
 ## Tests
 

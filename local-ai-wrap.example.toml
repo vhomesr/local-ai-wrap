@@ -18,6 +18,25 @@ idle_timeout_s = 900                 # stop after 15 min without demand; 0 = nev
 start_timeout_s = 180
 models = ["qwen4-35b-a3b"]
 default = true
+# Consumer discovery (docs/DISCOVERY_PROXY.md). GET /v1/models on the wrapper
+# lists every backend's own catalog under one namespace, so two services that
+# both answer "qwen4-35b-a3b" stay addressable: clients send
+# "polystrata/qwen4-35b-a3b" and the wrapper forwards the native ID unchanged.
+# namespace defaults to `name`; name it separately only to keep a stable public
+# ID while the backend is renamed, or to give a client-facing name that is not
+# the one /b/<name>/ uses.
+# namespace = "polystrata"
+# discovery = "auto"                 # auto | api | configured | off
+#   auto       probe the endpoint below, and fall back to `models` if it is down
+#   api        the backend's own word only: while its list is down, nothing of
+#              this backend is discoverable at all (and nothing is invented)
+#   configured never probe; publish `models` alone, labelled as declared
+#   off        not listed, still routable by name or by /b/polystrata/
+# discovery_path = "/v1/models"      # this backend's own model-list endpoint
+# discovery_start_backend = false    # may a model list start this service? Off
+#                                    # means a stopped backend is simply absent
+#                                    # from the list; on means "a list is worth a
+#                                    # cold start", and only that
 
 [[backends]]
 name = "strata"
@@ -27,6 +46,16 @@ health_path = "/health"
 idle_timeout_s = 900
 start_timeout_s = 180
 models = ["strata-qwen4"]
+# namespace = "strata"
+
+# The cache in front of every backend's model list. Consumers poll /v1/models
+# the way OpenAI clients do -- on startup and on an interval -- and each backend
+# is asked at most once per ttl_s however many clients ask. Both knobs are
+# anti-storm settings, which is why refresh=1 is not offered to consumers: it is
+# on /wrap/models, where an operator re-reads the catalogs after a download.
+# [discovery]
+# ttl_s = 5.0                        # how long one backend's answer is reused
+# timeout_s = 5.0                    # how long a probe may take before it fails
 
 # Command backend example (no Windows service):
 # [[backends]]
@@ -80,6 +109,20 @@ models = ["strata-qwen4"]
 # base_url = "http://127.0.0.1:1234"
 # health_path = "/api/v0/models"     # LM Studio's REST API has no /health
 # models = ["qwen3-4b-instruct-2507"]
+# namespace = "lmstudio"             # the prefix on these public IDs; defaults to
+#                                    # `name`, and clients send "lmstudio/<modelKey>"
+# discovery = "auto"                 # auto | configured | off -- and no "api",
+#                                    # because this backend's catalog authority is
+#                                    # catalog_source above. Discovery reuses that
+#                                    # observation (/api/v1/models, or lms ls --json)
+#                                    # instead of asking LM Studio's GET /v1/models,
+#                                    # which lists resident models only and answers
+#                                    # an empty list with JIT off -- hiding exactly
+#                                    # the cold models discovery exists to find.
+#                                    # There is no discovery_path or
+#                                    # discovery_start_backend here for the same
+#                                    # reason: one catalog authority, and discovery
+#                                    # may not start LM Studio's server or daemon.
 # resident = "auto"                  # desired state: the last model requested
 # idle_timeout_s = 900               # becomes --ttl on load
 # start_timeout_s = 180              # a 2 GiB model loads in ~3 s; a 35B needs minutes

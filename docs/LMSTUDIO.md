@@ -15,7 +15,7 @@ inside a daemon the wrapper must never kill. So ownership is split:
 | Concern | Owner | Mechanism |
 | --- | --- | --- |
 | The daemon (supervisor) | LM Studio | desktop app or `llmster`; wrapper observes only |
-| LM Studio catalog observation | LM Studio | `/api/v1/models` or configured CLI fallback, for wrapper control-plane use |
+| LM Studio catalog observation | LM Studio | `/api/v1/models` or configured CLI fallback; feeds `/wrap/models` and consumer `GET /v1/models` |
 | Engine packs (install/update/delete) | LM Studio | its own provisioning; wrapper never writes packs |
 | Engine *selection* | LM Studio | read from `lms runtime ls`; the wrapper refuses or reloads, never selects |
 | Which model is resident | **wrapper** | `lms load` / `lms unload` |
@@ -159,27 +159,30 @@ server, since what the wrapper did not start it will not stop either.
 control-plane snapshot (`/wrap/models` and admission checks), without changing
 who owns residency or engine selection:
 
-| Value | Catalog used by `/wrap/models` | If unavailable |
+| Value | Catalog used by the wrapper | If unavailable |
 | --- | --- | --- |
 | `api` | LM Studio `GET /api/v1/models` | catalog unavailable; no CLI fallback |
 | `cli` | `lms ls --json` | catalog unavailable |
 | `auto` (default) | API when the REST server is already running; otherwise CLI | API failure falls back to CLI and is reported |
 
-This is distinct from **consumer model discovery**. The intended wrapper
-`GET /v1/models` should query each backend's native catalog live, apply the
-configured namespace mapping to public model IDs, and return one consolidated
-JIT list of models reachable through the proxy. Backend model metadata should
-remain backend-sourced; this layer namespaces and aggregates, rather than
-maintaining a second persistent model registry. This consumer discovery adapter
-is not implemented yet: today `GET /v1/models` is still passed through to the
-selected backend. Inference requests remain transparent passthrough. The full
-developer contract and acceptance tests are in
-[DISCOVERY_PROXY.md](DISCOVERY_PROXY.md).
+This is the wrapper's **one** LM Studio catalog path: both `/wrap/models` and
+consumer model discovery read it, so the operator readout and the list clients
+choose from cannot disagree about what the store holds.
+
+Consumer discovery (`GET /v1/models`, [DISCOVERY_PROXY.md](DISCOVERY_PROXY.md))
+queries each backend's native catalog, namespaces the results as
+`<namespace>/<backend-native ID>` and returns one consolidated OpenAI-style
+list. It namespaces and aggregates; it keeps no second persistent registry, and
+it never loads a model to prove one exists. Notably it does **not** ask LM
+Studio's own `GET /v1/models`: with JIT off that endpoint lists resident models
+only, and was measured returning an empty list while the store held 14+ models.
 
 The `/wrap/models` readout is operator-facing and separate from that consumer
-list. It may show catalog-only entries and admission diagnostics; it does not
-replace or filter a backend's native discovery response. `catalog_source` does
-not yet drive a consumer-facing consolidated response.
+list: it may show catalog-only entries, residency and admission diagnostics, and
+the per-backend discovery provenance (which backend answered, from which
+endpoint, how recently, what failed) that the strict OpenAI response shape has
+no room for. It does not replace or filter a backend's native discovery
+response.
 
 Observation never starts the REST server just to populate `/wrap/models`. With
 `auto`, a
@@ -248,7 +251,7 @@ Three distinct sources, three rules:
 
 | Source | Rule |
 | --- | --- |
-| LM Studio JIT loading (any client request loads a model) | `jit = "require_off"`, asserted again inside the driver on every load. LM Studio's native `/v1/models` lists only resident models with JIT off; the planned wrapper discovery aggregator instead queries backend catalogs live so unloaded, proxyable models remain discoverable. Until that adapter lands, the wrapper still passes the native loaded-only list through |
+| LM Studio JIT loading (any client request loads a model) | `jit = "require_off"`, asserted again inside the driver on every load. LM Studio's native `/v1/models` lists only resident models with JIT off; the wrapper's consumer `GET /v1/models` therefore queries the store through `catalog_source`, so unloaded, proxyable models stay discoverable and a request -- never a listing -- is what loads one |
 | Switching models while another is resident | one `identifier` per lmstudio backend, `lms unload <identifier>` before loading a different key. The switch does not yet drain in-flight requests first. `lms unload --all` is refused rather than used: it would evict models the GUI or another backend loaded |
 | Two backends sharing the GPU (LM Studio vs PolyStrata `:8080` vs Strata `:8081`) | phase 4's `group` admission. Until then a foreign resident model -- another wrapper backend's or the GUI's -- is refused, so the failure is a named 502 instead of an out-of-memory crash |
 
@@ -517,12 +520,19 @@ promise behaviour that does not exist):
   `loadable_archs`, `excluded_archs`, `model_roots`, and
   `[runtime.lmstudio.load] context_length`.
 - `[[backends]]` with `kind = "lmstudio"`: `models`, `default`, `health_path`,
-  `idle_timeout_s`, `start_timeout_s`, `resident`, `identifier`. Process keys
-  (`service_name`, `command`) are refused -- the wrapper does not own it.
+  `idle_timeout_s`, `start_timeout_s`, `resident`, `identifier`,
+  `drain_timeout_s`, `server_idle_timeout_s`, `allow_foreign_resident`, and the
+  consumer-discovery `namespace` and `discovery` (`auto | configured | off`).
+  Process keys (`service_name`, `command`) are refused -- the wrapper does not
+  own it. `discovery_path` and `discovery_start_backend` are refused too: this
+  kind has no native model-list endpoint to choose (its catalog authority is
+  `catalog_source` above), and discovery may not start its REST server, let
+  alone its supervisor.
 - Deferred by design: `vram_budget_mib`, `allow_daemon_restart`, `estimate`,
-  `load.gpu/parallel/speculative`, and the lifecycle keys (`group`,
-  `exclusive`, `drain_timeout_s`, `server_idle_timeout_s`), which arrive with
-  the phase that acts on them.
+  `load.gpu/parallel/speculative`, `model_load` (backend-native per-model load
+  overrides: naming them was easier than choosing their schema), and the
+  admission keys (`group`, `exclusive`), which arrive with the phase that acts
+  on them.
 
 Probe ordering matters: `lms daemon status --json` is asked first and, if the
 supervisor is not running, `ls`/`ps`/`server status` are skipped, because those
@@ -600,8 +610,9 @@ server is behaving oddly, and `resident`, which is what is warm right now.
    live when LM Studio is available), request-time admission. The API catalog
    source is GET-only; discovery never starts LM Studio just to list models.
    The CLI client refuses commands outside its read allowlist. Consumer
-   `GET /v1/models` aggregation across backend catalogs and namespaces is not
-   implemented yet; it currently passes through to the selected backend.
+   `GET /v1/models` aggregation across backend catalogs and namespaces landed
+   separately, on top of this same catalog path: see
+   [DISCOVERY_PROXY.md](DISCOVERY_PROXY.md).
 2. **LmStudioDriver. Done.** `server_up`/`server_down` with ownership tracked,
    `load`/`unload` on the verified vectors, the JIT assertion inside the driver,
    exclusivity over its own identifiers (a foreign resident is refused, not

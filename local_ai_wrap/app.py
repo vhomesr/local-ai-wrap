@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import lmstudio
+from . import discovery, lmstudio
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate",
               "proxy-authorization", "te", "trailer", "transfer-encoding",
@@ -49,6 +49,14 @@ class Backend:
     models: list[str] = field(default_factory=list)
     default: bool = False
     kind: str = KIND_COMMAND
+    # Discovery (docs/DISCOVERY_PROXY.md): the namespace this backend's public
+    # model IDs carry, and how its catalog reaches GET /v1/models. `namespace`
+    # defaults to `name`; a separate key exists so a namespace may be chosen
+    # without renaming the backend that lifecycle calls and /b/<name>/ uses.
+    namespace: str = ""
+    discovery: str = "auto"               # auto | api | configured | off
+    discovery_path: str = "/v1/models"    # the backend's own model-list endpoint
+    discovery_start_backend: bool = False # may discovery wake this backend?
     # lmstudio backends (docs/LMSTUDIO.md): desired state, not process control.
     resident: str = lmstudio.RESIDENT_AUTO
     identifier: str = ""
@@ -64,6 +72,12 @@ class Backend:
     process: subprocess.Popen | None = field(default=None, repr=False)
     last_error: str | None = None
     requests: int = 0
+
+    def __post_init__(self):
+        # A backend always has a namespace: omitting the key means "the same word
+        # the operator already uses for this backend", not "no namespace".
+        if not self.namespace:
+            self.namespace = self.name
 
     @property
     def parsed(self):
@@ -84,6 +98,7 @@ class Config:
     admin_token: str | None = None
     backends: list[Backend] = field(default_factory=list)
     lmstudio: lmstudio.LmsRuntime | None = None
+    discovery: discovery.DiscoverySettings = field(default_factory=discovery.DiscoverySettings)
 
     @property
     def admin_required(self) -> bool:
@@ -123,9 +138,11 @@ _BACKEND_KEYS = {"name", "base_url", "service_name", "command", "health_path",
                  "idle_timeout_s", "start_timeout_s", "models", "default",
                  "kind", "resident", "identifier", "drain_timeout_s",
                  "server_idle_timeout_s", "allow_foreign_resident",
-                 "group", "exclusive", "estimate"}
+                 "namespace", "discovery", "discovery_path",
+                 "discovery_start_backend",
+                 "group", "exclusive", "estimate", "model_load"}
 _TOP_KEYS = {"listen_host", "listen_port", "log_path", "admin_auth",
-             "admin_token", "backends", "runtime"}
+             "admin_token", "backends", "runtime", "discovery"}
 # Only these keys may appear on an lmstudio backend in this build: a key is
 # accepted only when this build actually reads it, so a config copied out of
 # the design doc fails at check-config instead of silently doing nothing.
@@ -136,9 +153,29 @@ _TOP_KEYS = {"listen_host", "listen_port", "log_path", "admin_auth",
 _PROCESS_KEYS = {"service_name", "command"}
 _LMSTUDIO_KEYS = {"resident", "identifier", "drain_timeout_s",
                   "server_idle_timeout_s", "allow_foreign_resident"}
+# Per-backend discovery syntax that describes *how* to probe a native endpoint.
+# An lmstudio backend has no such endpoint to configure and may not be woken for a
+# list, so both keys are refused -- each in its own voice, because the two reasons
+# are unrelated: one is that a second catalog selector would give two answers to
+# one question, the other that discovery must never start LM Studio's server.
+# (docs/DISCOVERY_PROXY.md, "Backend discovery adapters")
+_DISCOVERY_REFUSALS = {
+    "discovery_path": (
+        'discovery_path chooses a native model-list endpoint, and a kind = "lmstudio" '
+        "backend has none to choose. Its catalog authority is "
+        "runtime.lmstudio.catalog_source (auto | api | cli) and discovery reuses that "
+        "observation, so a third LM Studio catalog path is never created -- in "
+        "particular not LM Studio's own GET /v1/models, which lists resident models "
+        "only and would hide every cold model in the store"),
+    "discovery_start_backend": (
+        'discovery_start_backend is refused on a kind = "lmstudio" backend: '
+        "discovery may not start LM Studio's REST server, let alone its supervisor "
+        "(docs/LMSTUDIO.md, Supervisor modes). The store is still listable while the "
+        "server is down, through lms ls --json"),
+}
 # Named in the design contract but not read yet: refused, not ignored, and the
 # message says which phase acts on them.
-_FUTURE_BACKEND_KEYS = {"group", "exclusive", "estimate"}
+_FUTURE_BACKEND_KEYS = {"group", "exclusive", "estimate", "model_load"}
 
 
 def load_config(path: str | Path) -> Config:
@@ -168,6 +205,12 @@ def load_config(path: str | Path) -> Config:
             cfg.lmstudio = lmstudio.runtime_from_config(table)
         except ValueError as e:
             raise ConfigError(str(e)) from None
+    disc_table = raw.get("discovery")
+    if disc_table is not None:
+        try:
+            cfg.discovery = discovery.settings_from_config(disc_table)
+        except ValueError as e:
+            raise ConfigError(str(e)) from None
     entries = raw.get("backends") or []
     if not entries:
         raise ConfigError("config must define at least one [[backends]] entry")
@@ -189,6 +232,10 @@ def load_config(path: str | Path) -> Config:
                 raise ConfigError(
                     f"backend {e['name']!r}: kind = \"lmstudio\" backends are not "
                     f"processes the wrapper owns, so {forbidden} are not allowed")
+            for key in sorted(_DISCOVERY_REFUSALS):
+                if key in e:
+                    raise ConfigError(f"backend {e['name']!r}: "
+                                      + _DISCOVERY_REFUSALS[key])
         else:
             if bool(e.get("service_name")) == bool(e.get("command")):
                 raise ConfigError(
@@ -204,11 +251,25 @@ def load_config(path: str | Path) -> Config:
         if deferred:
             raise ConfigError(
                 f"backend {e['name']!r}: not implemented by this build: {deferred} "
-                "(admission groups arrive with docs/LMSTUDIO.md phase 4; remove "
-                "them or wait for that phase)")
+                "(admission groups arrive with docs/LMSTUDIO.md phase 4; "
+                "model_load -- backend-native per-model load overrides -- is an open "
+                "config schema in docs/DISCOVERY_PROXY.md and is deliberately not "
+                "invented early; remove them or wait for that phase)")
         health_path = e.get("health_path")
         if health_path is None:
             health_path = LMSTUDIO_HEALTH if kind == KIND_LMSTUDIO else "/health"
+        # A missing namespace key means the backend's own name, which is the
+        # least-surprising namespace and the one the operator already types into
+        # /b/<name>/. An *explicit* empty is a different thing: a typo, not an
+        # omission, and silently naming it after the backend is how a config ends
+        # up meaning something other than what it says. Validated here rather than
+        # at request time, so an unusable namespace is a config error.
+        named = e["namespace"] if "namespace" in e else e["name"]
+        try:
+            namespace = discovery.valid_namespace(named, e["name"])
+        except ValueError as bad:
+            raise ConfigError(str(bad)) from None
+        mode = _resolve_discovery_mode(e, kind)
         backend = Backend(
             name=e["name"], base_url=e["base_url"].rstrip("/"),
             service_name=e.get("service_name"), command=e.get("command"),
@@ -217,6 +278,9 @@ def load_config(path: str | Path) -> Config:
             start_timeout_s=float(e.get("start_timeout_s", 180)),
             models=list(e.get("models", [])), default=bool(e.get("default", False)),
             kind=kind,
+            namespace=namespace, discovery=mode,
+            discovery_path=_resolve_discovery_path(e),
+            discovery_start_backend=_resolve_discovery_start(e, mode),
             resident=str(e.get("resident", lmstudio.RESIDENT_AUTO)),
             identifier=str(e.get("identifier") or f"wrap-{e['name']}"),
             drain_timeout_s=float(e.get("drain_timeout_s", 30.0)),
@@ -242,6 +306,7 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError("multiple backends: mark one default = true")
     if sum(b.default for b in cfg.backends) > 1:
         raise ConfigError("only one backend may be default")
+    _validate_namespaces(cfg)
     return cfg
 
 
@@ -260,6 +325,101 @@ def _resolve_kind(e: dict) -> str:
     raise ConfigError(
         f"backend {e['name']!r}: exactly one of service_name/command required "
         '(or kind = "lmstudio")')
+
+
+def _resolve_discovery_mode(e: dict, kind: str) -> str:
+    """`discovery` as a mode this kind can honour, or a ConfigError naming the reason.
+
+    The vocabulary is per-kind on purpose: `api` means "trust only my native
+    model-list endpoint" for a service or command backend, and for LM Studio it
+    would be a second selector for a catalog `runtime.lmstudio.catalog_source`
+    already owns -- so it is refused rather than quietly mapped onto something.
+    """
+    mode = str(e.get("discovery", "auto"))
+    allowed = (discovery.MODES_LMSTUDIO if kind == KIND_LMSTUDIO
+               else discovery.MODES_MANAGED)
+    if mode in allowed:
+        return mode
+    if kind == KIND_LMSTUDIO and mode == "api":
+        raise ConfigError(
+            f"backend {e['name']!r}: discovery = \"api\" is not a thing to choose for "
+            "a kind = \"lmstudio\" backend. Its catalog authority is "
+            "runtime.lmstudio.catalog_source (auto | api | cli) and discovery reuses "
+            "that observation, so a third LM Studio catalog path is never created")
+    raise ConfigError(f"backend {e['name']!r}: discovery = {mode!r} must be one of "
+                      f"{list(allowed)}")
+
+
+def _resolve_discovery_path(e: dict) -> str:
+    """The backend's native model-list path, validated as a path.
+
+    Only a path: an absolute URL here would point discovery at a different service
+    than the one this backend's `base_url`, health checks and proxy all use, and
+    the two would drift apart the first time the backend moved ports.
+    """
+    path = str(e.get("discovery_path", "/v1/models"))
+    if (not path.startswith("/") or path.startswith("//")
+            or "?" in path or "#" in path or "://" in path):
+        raise ConfigError(
+            f"backend {e['name']!r}: discovery_path {path!r} must be a single path "
+            'beginning with one "/" (no query, no authority: the host comes from '
+            "base_url)")
+    return path
+
+
+def _resolve_discovery_start(e: dict, mode: str) -> bool:
+    """Whether discovery may wake this backend, refused where it would mean nothing.
+
+    Only managed kinds reach this: the kind = "lmstudio" refusal happens with the
+    key's presence in `load_config`, since the key means nothing on that kind even
+    when set to false. What is left is the one combination that is *self*-defeating:
+    asking to be started for a catalog this mode never probes.
+    """
+    value = bool(e.get("discovery_start_backend", False))
+    if not value:
+        return False
+    if mode in ("off", "configured"):
+        raise ConfigError(
+            f"backend {e['name']!r}: discovery_start_backend = true with discovery = "
+            f"{mode!r} starts a backend for a catalog that will not be probed; set "
+            'discovery = "auto" or "api", or drop discovery_start_backend')
+    return True
+
+
+def _validate_namespaces(cfg: Config) -> None:
+    """Namespaces must be unambiguous before a single request arrives.
+
+    Three rules, all fatal, all cheap:
+    - no two backends reachable under names differing only by case, because a
+      client would have no way to tell which one it reached;
+    - no static alias that looks namespaced. `models = ["lmstudio/qwen3"]` is both
+      a declared route to native `lmstudio/qwen3` and the public ID of a different
+      native ID (`qwen3`) on that backend, and whichever way it resolved, one of
+      the two meanings would be silent. Aliases may not override a namespaced ID
+      at all, so the config says so first;
+    - the same alias twice is already refused above: one model, one owner.
+    """
+    lowercased: dict[str, str] = {}
+    for b in cfg.backends:
+        key = b.namespace.lower()
+        owner = lowercased.get(key)
+        if owner is not None and owner != b.name:
+            raise ConfigError(
+                f"backend {b.name!r}: namespace {b.namespace!r} collides with backend "
+                f"{owner!r}; a public ID must identify exactly one backend")
+        lowercased[key] = b.name
+    namespaces = {b.namespace for b in cfg.backends}
+    for b in cfg.backends:
+        for model in b.models:
+            head = discovery.namespace_of(model)
+            if head is None or head not in namespaces:
+                continue
+            raise ConfigError(
+                f"backend {b.name!r}: models entry {model!r} begins with the "
+                f"namespace {head!r}, so it is both a declared route and a namespaced "
+                "public ID. Declare the backend-native ID without the prefix "
+                f"({model.split('/', 1)[1]!r}) and let discovery publish the "
+                "namespaced form")
 
 
 # --- memory pressure -------------------------------------------------------
@@ -510,7 +670,8 @@ class Wrap:
     def __init__(self, cfg: Config, reaper_interval_s: float = 10.0,
                  lms: lmstudio.LmsClient | None = None,
                  snapshot_ttl_s: float = 2.0, policy_ttl_s: float = 20.0,
-                 driver: lmstudio.LmStudioDriver | None = None):
+                 driver: lmstudio.LmStudioDriver | None = None,
+                 discovery_service: discovery.DiscoveryService | None = None):
         self.cfg = cfg
         self.log = MetricsLog(cfg.log_path)
         self.started_at = time.time()
@@ -520,6 +681,7 @@ class Wrap:
         self._reaper_stop = threading.Event()
         self._lms = lms
         self._driver = driver
+        self._discovery = discovery_service
         self._snapshot: lmstudio.Observation | None = None
         self._snapshot_at = 0.0
         self._snapshot_lock = threading.Lock()
@@ -527,6 +689,28 @@ class Wrap:
         # honest log events: a model disappearing without an unload of ours is
         # the TTL firing, and an operator should see that in the log.
         self._resident_seen: dict[str, tuple[str, float]] = {}
+
+    # -- consumer discovery (docs/DISCOVERY_PROXY.md)
+    @property
+    def discovery(self) -> discovery.DiscoveryService:
+        """The live index and the resolver, in one object.
+
+        Built on first use, and injectable, so a Wrap that only proxies (or a test
+        that only checks passthrough) never probes anything. The LM Studio rows come
+        from the same cached observation /wrap/models reads: one catalog path per
+        backend kind, so the operator readout and the consumer list cannot disagree
+        about what the store holds.
+        """
+        if self._discovery is None:
+            self._discovery = discovery.DiscoveryService(
+                self.cfg, self.cfg.discovery, start=ensure_started,
+                lmstudio_observe=lambda: self.lmstudio_snapshot(
+                    ttl=self.cfg.discovery.ttl_s),
+                log=self.log)
+        return self._discovery
+
+    def model_index(self, refresh: bool = False) -> discovery.ModelIndex:
+        return self.discovery.index(refresh)
 
     # -- LM Studio observation (read-only; None when not configured)
     def lmstudio_client(self) -> lmstudio.LmsClient | None:
@@ -816,20 +1000,96 @@ def make_handler(wrap: Wrap):
                     return self._send_json(404, {"error": f"unknown backend {name!r}"})
                 upstream_path = "/" + tail
             body = self._read_body()
-            if backend is None:
-                model = None
+            if backend is None and method == "GET" and path == "/v1/models":
+                # Consumer discovery is the wrapper's own answer: one consolidated,
+                # namespaced list from every backend's adapter. Note what is *not*
+                # intercepted: /b/<name>/v1/models stays passthrough, which is how
+                # a client asks one backend what it itself reports.
+                return self._consumer_models()
+            model = None
+            if body:
                 try:
-                    model = json.loads(body).get("model") if body else None
-                except ValueError:
-                    pass
-                backend = cfg.backend_for_model(model)
-            else:
-                model = None
-                try:
-                    model = json.loads(body).get("model") if body else None
-                except ValueError:
-                    pass
-            self._proxy(method, backend, upstream_path, parsed.query, body, model)
+                    value = json.loads(body).get("model")
+                except (ValueError, AttributeError):
+                    value = None
+                if isinstance(value, str) and value:
+                    model = value
+            try:
+                index = wrap.model_index()
+                decision = (index.resolve(model) if backend is None
+                            else index.resolve_pinned(backend, model))
+            except discovery.ModelRouteError as e:
+                # The client contradicted its own /b/<name>/ pin: a bad request.
+                return self._refuse_model(method, path, model, str(e), 400,
+                                          backend.name)
+            except discovery.ModelError as e:
+                # A model this wrapper cannot find at all. Not a fall through: the
+                # default backend answering `nope/m1` is how a typo becomes another
+                # service's mysterious wrong output.
+                return self._refuse_model(method, path, model, str(e))
+            wanted = decision.translation
+            if wanted is not None:
+                translated = discovery.translate_model_id(body, wanted)
+                if translated is None:
+                    # Cannot translate, cannot forward: sending the public ID on
+                    # would hand the backend an identity it has never heard of,
+                    # and re-serialising the body would rewrite fields that belong
+                    # to the client. Fail the request instead of both.
+                    return self._send_json(
+                        400, {"error": f"cannot map model {model!r} to its backend ID "
+                                       f"{wanted!r}: the body's top-level model field "
+                                       "is not a JSON string we can splice",
+                              "backend": decision.backend.name})
+                body = translated
+            self._proxy(method, decision.backend, upstream_path, parsed.query, body,
+                        model, decision, decision.matched)
+
+        def _consumer_models(self):
+            """GET /v1/models: the JIT consolidated list consumers choose from.
+
+            Part of the inference API, so no `admin_auth` gate -- the model list is
+            what a client needs before it can ask anything, and the wrapper is not
+            an authn/z boundary. And no `refresh=1`: forcing a probe is a management
+            affordance, because a consumer able to bypass the cache would use it on
+            every poll and the TTL would stop protecting the backends.
+            """
+            started = time.time()
+            try:
+                index = wrap.model_index()
+                payload = discovery.consumer_model_list(index)
+                provenance = {row["backend"]: row["provenance"]
+                              for row in discovery.report(index)["backends"]}
+            except Exception as e:            # discovery may fail, but not silently
+                wrap.log.write({"ts": started, "event": "models", "path": "/v1/models",
+                                "status": 502, "error": f"{type(e).__name__}: {e}",
+                                "latency_s": round(time.time() - started, 3)})
+                return self._send_json(502, {"error": f"model discovery failed: {e}"})
+            wrap.log.write({"ts": started, "event": "models", "path": "/v1/models",
+                            "status": 200, "count": len(payload["data"]),
+                            "provenance": provenance,
+                            "latency_s": round(time.time() - started, 3)})
+            return self._send_json(200, payload)
+
+        def _refuse_model(self, method, path, model, why, status=404, backend=None):
+            """A model this wrapper cannot address: a client error, logged and named.
+
+            Not a 502, and above all not a fall through to the default backend:
+            `nope/qwen3` answered by an unrelated service is how a typo becomes
+            somebody else's mysterious wrong output.
+
+            The two statuses are the two client mistakes. On an unpinned path the
+            wrapper cannot find the model at all, which is a 404; on `/b/<name>/`
+            the client has contradicted itself between the path and the body, which
+            is a malformed request rather than an absent resource.
+            """
+            wrap.log.write({"ts": time.time(), "backend": backend, "model": model,
+                            "method": method, "path": path, "status": status,
+                            "latency_s": 0.0, "ttft_s": None, "error": why,
+                            "route": "refused"})
+            payload = {"error": why}
+            if backend:
+                payload["backend"] = backend       # the pin the client contradicted
+            return self._send_json(status, payload)
 
         def _management(self, method, path, query=""):
             if not self._admin_ok():
@@ -844,9 +1104,14 @@ def make_handler(wrap: Wrap):
             if method == "GET" and path in ("/wrap/models", "/wrap/runtime"):
                 refresh = urllib.parse.parse_qs(query).get("refresh") == ["1"]
                 obs = wrap.lmstudio_snapshot(refresh)
-                view = (lmstudio.models_view(cfg, obs) if path == "/wrap/models"
-                        else lmstudio.runtime_view(cfg, obs, wrap.lmstudio_driver()))
-                return self._send_json(200, view)
+                if path == "/wrap/models":
+                    # refresh=1 is honoured here and only here: it is how an
+                    # operator re-reads the catalogs after downloading a model,
+                    # and the same provenance the consumer response cannot carry.
+                    return self._send_json(200, lmstudio.models_view(
+                        cfg, obs, discovery.report(wrap.model_index(refresh))))
+                return self._send_json(200, lmstudio.runtime_view(
+                    cfg, obs, wrap.lmstudio_driver()))
             parts = path.strip("/").split("/")
             if (method == "POST" and len(parts) == 4 and parts[:2] == ["wrap", "services"]
                     and parts[3] in ("start", "stop", "restart")):
@@ -871,9 +1136,20 @@ def make_handler(wrap: Wrap):
                 return self._send_json(200, backend_state(b))
             return self._send_json(404, {"error": "unknown management route"})
 
-        def _proxy(self, method, b: Backend, path, query, body, model):
+        def _proxy(self, method, b: Backend, path, query, body, model, decision=None,
+                   route="model"):
+            """Forward one request. `decision` is the discovery resolution.
+
+            Two model names exist from here down and mixing them is the bug: the
+            public ID is what the client asked for and what the log records for the
+            client's sake, while the native ID is what residency, admission and the
+            backend itself understand. Only the latter may reach `lms load`.
+            """
             started = time.time()
+            native = decision.model_for_backend if decision is not None else model
             record = {"ts": started, "backend": b.name, "model": model,
+                      "native_model": native if native != model else None,
+                      "route": route,
                       "method": method, "path": path, "status": None,
                       "latency_s": None, "ttft_s": None, "error": None}
             try:
@@ -884,7 +1160,7 @@ def make_handler(wrap: Wrap):
                               memory=memory_pressure())
                 wrap.log.write(record)
                 return self._send_json(502, {"error": str(e), "backend": b.name})
-            refusal = wrap.route_refusal(b, model)
+            refusal = wrap.route_refusal(b, native)
             if refusal:
                 # The client asked for something this engine cannot run; saying
                 # so now is cheaper than a load that fails after connecting.
@@ -900,7 +1176,7 @@ def make_handler(wrap: Wrap):
                 # cannot run is refused in milliseconds, while loading one it can
                 # run costs minutes. LmsError is a RuntimeError, so a load LM
                 # Studio refused arrives as the same 502-with-reason shape.
-                wrap.ensure_resident(b, model)
+                wrap.ensure_resident(b, native)
             except RuntimeError as e:
                 record.update(status=502, error=str(e),
                               latency_s=round(time.time() - started, 3),

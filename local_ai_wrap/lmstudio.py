@@ -1069,8 +1069,21 @@ def age_s(epoch_ms) -> float | None:
     return round(max(0.0, time.time() - epoch_ms / 1000.0), 1)
 
 
-def models_view(cfg: Config, obs: Observation | None) -> dict:
-    """Merged model table across every backend kind: is this answerable now?"""
+def models_view(cfg: Config, obs: Observation | None,
+                discovery_report: dict | None = None) -> dict:
+    """Merged model table across every backend kind: is this answerable now?
+
+    This stays deliberately richer than the consumer's `GET /v1/models`:
+    residency, TTL, effective metadata, catalog-only entries and *why* something
+    is unrouted are control-plane questions, and the two views agreeing on the
+    model ID is the only overlap they need (`public_id` here is exactly what a
+    client must send).
+
+    `discovery_report` is the per-backend provenance from
+    ``discovery.report(index)`` -- which backend answered, from which endpoint,
+    how recently, and what failed. The consumer response cannot carry that
+    without becoming non-OpenAI, so it lands here.
+    """
     loaded = obs.loaded_by_identifier() if obs else {}
     store = obs.store_by_key() if obs else {}
     routed: set[str] = set()
@@ -1080,12 +1093,14 @@ def models_view(cfg: Config, obs: Observation | None) -> dict:
             for m in b.models:
                 routed.add(m)
                 models.append({"backend": b.name, "kind": b.kind, "model": m,
+                               "public_id": f"{b.namespace}/{m}",
                                "resident": None, "state": None})
             continue
         rec = loaded.get(b.identifier)
         for m in b.models:
             routed.add(m)
             entry: dict[str, Any] = {"backend": b.name, "kind": b.kind, "model": m,
+                                     "public_id": f"{b.namespace}/{m}",
                                      "resident": False, "state": None,
                                      "identifier": b.identifier}
             if rec and rec.get("modelKey") == m:
@@ -1121,11 +1136,20 @@ def models_view(cfg: Config, obs: Observation | None) -> dict:
         # same list. Same `refusal` the proxy asks, so the readout cannot promise
         # what a request would refuse.
         cache: dict = {}
+        # The public ID a client would use for a catalog-only model. One row per
+        # lmstudio backend is honest: the same store is addressable under each of
+        # their namespaces, and only the operator's `models` decides which are
+        # also declared routes.
+        lm_namespaces = [b.namespace for b in cfg.backends if b.kind == "lmstudio"]
         for key, meta in store.items():
             if key in routed:
                 continue
             ref = refusal(cfg.lmstudio, key, obs, cache)
-            unrouted.append({"model": key, "architecture": meta.get("architecture"),
+            unrouted.append({"model": key, "public_id": (
+                                 f"{lm_namespaces[0]}/{key}" if len(lm_namespaces) == 1
+                                 else None),
+                             "public_ids": [f"{ns}/{key}" for ns in lm_namespaces],
+                             "architecture": meta.get("architecture"),
                              "type": meta.get("type"),
                              "size_bytes": meta.get("sizeBytes"),
                              "max_context_length": meta.get("maxContextLength"),
@@ -1136,6 +1160,10 @@ def models_view(cfg: Config, obs: Observation | None) -> dict:
                              "why": (ref or {}).get("why")})
     out: dict[str, Any] = {"models": models, "unrouted": unrouted,
                            "catalog_source": obs.catalog_source if obs else None}
+    if discovery_report is not None:
+        # Kept separate from `models`: this is per-backend health of the discovery
+        # path itself, not a claim about any individual model.
+        out["discovery"] = discovery_report
     if cfg.lmstudio is None:
         out["lmstudio"] = {"configured": False}
     elif obs is None:
@@ -1596,29 +1624,50 @@ def _validate_store(cfg: Config, rt: LmsRuntime, obs: Observation,
     _warn_if_selected_engine_lacks_archs(rt, obs, known_archs, warnings, cache)
 
 
+def non_consumable_reason(meta: dict) -> str | None:
+    """Why this store entry is not independently consumable as a model, or None.
+
+    The one measured case is the multimodal projector: LM Studio indexes
+    `gemma-4-e2b-it-mmproj.gguf` as `type: "llm"` with a `clip` architecture and
+    476M parameters, so it looks exactly like a small model to every field except
+    the file name. Loading it does not fail -- it generates garbage, which is the
+    outcome admission exists to prevent.
+
+    This is the *only* exclusion discovery applies, and it is deliberately narrow.
+    A wrapper heuristic that hides a model is worse than a model that fails
+    honestly: the binary architecture scan missed `muse-glimmer` and `lms load`
+    succeeded anyway, so nothing here may drop a row for predicted load failure.
+    An embedding model, for instance, is a model -- just not a chat one -- and
+    stays in the list until endpoint-specific capability filtering is its own
+    feature.
+    """
+    name = str(meta.get("path") or meta.get("modelKey") or "").lower()
+    if MMPROJ_HINT in name:
+        return (f"is a multimodal projector sidecar ({MMPROJ_HINT} in the file "
+                "name), which LM Studio indexes as an llm but is not a model")
+    return None
+
+
 def _kind_refusal_reason(meta: dict) -> str | None:
     """Why this store entry cannot answer /v1/chat/completions, whatever its architecture.
 
     Two measured cases, both invisible to an architecture check. `type` is the
     vendor's own word for the artifact (nomic-embed-text says "embedding"): an
     embedding model has no conversation to have, and `lms load` would happily
-    spend minutes finding that out. The other is worse because the vendor says
-    the wrong thing -- LM Studio indexes a vision projector as `type: "llm"`, so
-    a `clip` sidecar with 476M parameters looks exactly like a small model.
-    Loading that does not fail; it generates garbage, which is the one outcome
-    admission exists to prevent.
+    spend minutes finding that out. The other is the sidecar above, which is worse
+    because the vendor says the wrong thing about it -- so it is refused at the
+    gate *and* left out of the consumer list, while an embedder is only refused
+    here.
     """
     kind = meta.get("type")
     if kind is not None and kind not in CHAT_TYPES:
         return (f"is a {kind!r} artifact, not a chat model; this wrapper serves "
                 "/v1/chat/completions, and an engine load will not change what "
                 "the weights are")
-    name = str(meta.get("path") or meta.get("modelKey") or "").lower()
-    if MMPROJ_HINT in name:
-        return (f"is a multimodal projector sidecar ({MMPROJ_HINT} in the file "
-                "name), which LM Studio indexes as an llm but is not a model -- "
-                "it is the vision encoder that accompanies one. Route the model "
-                "it sits next to instead")
+    sidecar = non_consumable_reason(meta)
+    if sidecar:
+        return f"{sidecar} -- it is the vision encoder that accompanies one. " \
+               "Route the model it sits next to instead"
     return None
 
 
