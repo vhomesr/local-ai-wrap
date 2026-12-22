@@ -16,11 +16,12 @@ jobs:
         os: [windows-latest, ubuntu-latest]
         python: ["3.11", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
         with:
           python-version: ${{ matrix.python }}
           enable-cache: true
+          cache-dependency-glob: pyproject.toml
       - name: Lint
         run: uv run --with "ruff>=0.6" ruff check .
       - name: Tests
