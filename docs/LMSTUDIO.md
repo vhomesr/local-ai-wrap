@@ -201,6 +201,19 @@ milliseconds, while discovering it during a 22 GiB load costs minutes and a
 crash. `lms load` returning success without the identifier appearing in
 `lms ps` is treated as a failure, not as luck.
 
+On a request for a *different* model under the same backend identifier, the
+driver unloads the resident model before loading the new one. This enforces one
+resident model per identifier, but there is a current safety gap: that switch
+path does **not** drain an in-flight generation first. The idle reaper does
+drain before unloading; the switch path can cut off a generation already in
+progress. Do not treat switching during concurrent requests as safe yet.
+
+There is no manual LM Studio unload endpoint under `/wrap/`. The driver has an
+internal unload operation for switching and the reaper, but
+`POST /wrap/services/<name>/stop` refuses for `kind = "lmstudio"` (501). An
+operator can use `lms unload <identifier>` directly; the router observes the
+model gone and reloads it on the next matching request.
+
 Now in the loop: the engine check (`assert_engine`, between the JIT assertion and
 the load) and, under `engine_drift = "reload"`, the unload-and-load again when the
 selected pack changed since this identifier was loaded. Still outside it: the
@@ -219,7 +232,7 @@ Three distinct sources, three rules:
 | Source | Rule |
 | --- | --- |
 | LM Studio JIT loading (any client request loads a model) | `jit = "require_off"`, asserted again inside the driver on every load. Verified consequence: with JIT off, `/v1/models` lists only resident models, so passthrough stops advertising unloaded models |
-| Switching models while another is resident | one `identifier` per lmstudio backend, `lms unload <identifier>` before loading a different key. `lms unload --all` is refused rather than used: it would evict models the GUI or another backend loaded |
+| Switching models while another is resident | one `identifier` per lmstudio backend, `lms unload <identifier>` before loading a different key. The switch does not yet drain in-flight requests first. `lms unload --all` is refused rather than used: it would evict models the GUI or another backend loaded |
 | Two backends sharing the GPU (LM Studio vs PolyStrata `:8080` vs Strata `:8081`) | phase 4's `group` admission. Until then a foreign resident model -- another wrapper backend's or the GUI's -- is refused, so the failure is a named 502 instead of an out-of-memory crash |
 
 Supporting guarantees: per-backend single-flight load (existing lock), a fixed
@@ -340,26 +353,29 @@ metadata. Both are normalized to the same internal record before policy checks.
   accompanies one (see The model store, measured). Both checks run before the
   architecture scan, because an architecture check cannot see them: `clip` is a
   legitimate architecture, and the projector would load.
-- an `architecture` that cannot run here. Detection is automatic, enforcement
-  is declared. The wrapper reads the architecture name out of the installed
-  engine packs' own `llama*`/`ggml*` binaries (name plus its NUL terminator, so
-  `qwen3` is not satisfied by `qwen35moe`) and answers in two tiers: no
-  installed pack mentions it -> error; the selected pack lacks it but another
-  installed pack has it -> warning, because an engine change may be what the
-  operator wants. Measured on this box, over the 23 selectable packs (two more
-  directories are tombstones; see Engine policy):
-  `strata-ple` in none (so `qwen4-35b-a3b` is PolyStrata's, permanently), while
-  `qwen4exp`, `dflash` and `muse-glimmer` appear in the ten packs at 2.65.0 and
-  newer and not in 1.65.0 or 2.14.0 -- which is why no list of "unfriendly"
-  architectures is hardcoded here; only the binaries know, and an unsupported
-  architecture fails at load rather than degrading. `excluded_archs` states the
-  same verdict in the operator's words, `loadable_archs` is the whitelist that
-  overrides the scan (a fork's engine may know an architecture the stock
-  strings do not show). The stdlib GGUF header parser also cross-checks the
-  index against the file on disk and warns when they disagree. `excluded_archs`
-  therefore starts at the measured verdict (`["strata-ple"]` on this box), not
-  at a list of exotic-sounding names: excluding an architecture the installed
-  packs do support denies working models for no reason.
+- an `architecture` the wrapper believes it cannot run. The wrapper scans
+  installed engine binaries for architecture-name strings (including the NUL
+  terminator, so `qwen3` is not satisfied by `qwen35moe`). This is a heuristic,
+  not a capability API: a miss currently refuses the model, but a missing string
+  does **not** prove the engine cannot load it. `loadable_archs` overrides the
+  scan; `excluded_archs` is an explicit operator refusal and takes precedence.
+  The GGUF header parser also cross-checks the index against a file path when
+  one is available.
+
+  **Live counterexample: Muse Glimmer 1.5.** The binary scan reported no
+  `muse-glimmer` support, but on 2026-12-22 LM Studio's installed CLI loaded
+  `muse-glimmer-1.5-30b` successfully in 33.75 s using `lms load` with
+  `context_length = 4096` and a 120 s TTL. A direct
+  `POST /v1/chat/completions` then returned HTTP 200 and generated
+  `reasoning_content`; the 12- and 64-token test limits were exhausted before
+  it returned final `content`. Before the explicit load, the same endpoint
+  returned `400 No models loaded`, as expected with JIT off. The test model was
+  explicitly unloaded afterward.
+  This proves the scanner can falsely refuse a model the selected LM Studio
+  engine can load. It does **not** yet prove a normal user-facing completion.
+  The live wrapper config still explicitly lists `muse-glimmer` in
+  `excluded_archs`, so the wrapper continues to refuse it until that operator
+  policy is changed. The 23-pack scan remains useful evidence, not the verdict.
 
 The same rules answer a request: the proxy refuses an unroutable model with
 503 and the reason, using the cached observation only (fresh within
@@ -372,14 +388,15 @@ resident?, state, arch, ctx, size, ttl, lastUsedTime, engine. `GET
 /wrap/runtime` reports supervisor mode (`isDaemon`), version, selected engine
 pack, and policy drift. Auth is the existing `admin_auth` switch; no new secret.
 
-Every row of `unrouted` -- store entries no backend declares -- carries
-`routeable`, `reason` and `why`, from the same `refusal()` the proxy consults on a
-request. That sharing is the point: "11 unrouted" is not information, because it
-does not separate the four models nobody declared (an operator gap, fixable in the
-TOML) from the five no installed pack can run and the two that are not chat models
-at all (facts about the box, where adding them to `models` would be the mistake).
-Three callers, one function, so the readout can never promise what a request would
-refuse.
+The `unrouted` field means **catalog-only**: store entries no backend declares.
+Each row carries `routeable`, `reason` and `why`, from the same `refusal()` the
+proxy consults on a request. `routeable = true` means only that the current
+admission checks found no refusal; it does not mean the model was load-tested or
+fits in VRAM. A false result can come from explicit config (`excluded_archs`), a
+non-chat artifact, context limits, or the binary-string heuristic. Muse Glimmer's
+successful direct load demonstrates that a heuristic refusal can be wrong.
+Three callers share one function, so the readout and request path agree on the
+same policy—even when later evidence shows that policy needs correcting.
 
 ## The model store, measured
 
@@ -561,27 +578,28 @@ server is behaving oddly, and `resident`, which is what is warm right now.
 ## Phasing
 
 1. **Discovery, read-only. Done.** `lms ls/ps/daemon status/server status
-   --json` parsing, `/wrap/models`, `/wrap/runtime`, `check-config` validation
-   (static always, live when `lms` exists), request-time admission. Nothing in
-   this phase can change LM Studio's state; the client refuses mutating
-   commands by allowlist, not by convention.
+   --json` parsing, configurable `/api/v1/models` versus `lms ls --json` catalog,
+   `/wrap/models`, `/wrap/runtime`, `check-config` validation (static always,
+   live when LM Studio is available), request-time admission. The API catalog
+   source is GET-only; discovery never starts LM Studio just to list models.
+   The CLI client refuses commands outside its read allowlist.
 2. **LmStudioDriver. Done.** `server_up`/`server_down` with ownership tracked,
    `load`/`unload` on the verified vectors, the JIT assertion inside the driver,
    exclusivity over its own identifiers (a foreign resident is refused, not
    evicted), TTL as primary with the reaper as backstop, and `lms server stop`
    only for a server this process started. Request order is admission ->
    server -> residency, so a doomed model is refused before anything expensive
-   starts.
-   Two store rules from this phase's list are still documentation only: a
-   `modelKey` whose identifier ends in `.gguf` is a projector or fragment and
-   should not be routable, and a `path` that resolves to no bytes should be
-   reported as *unverifiable* (a hub/virtual entry) rather than *missing*.
+   starts. Model switches unload the previous key before loading the new one,
+   but do not yet drain in-flight generations; no manual unload management
+   endpoint exists. See the lifecycle caveats above.
 3. **Engine policy, read side. Done.** `lms runtime ls` is parsed for the
    `SELECTED` check mark (no `--json` exists for it), drift is measured against
    that rather than against the app's preferences file alone, a disagreement
    between the two is reported as `conflict`, `engine pack missing` refuses before
    `lms load`, and `engine_drift` is acted on: `refuse`, `reload` (unload and load
    again when the selected pack changed since this identifier loaded), `ignore`.
+   The binary architecture scan is a heuristic, not proof: direct `lms load`
+   succeeded for Muse Glimmer although the scan missed its architecture.
    Deliberately not done: running `select` or `get`. `select` takes `[alias]` or
    `--latest` with no way to pin a version, and `get` reaches the network -- both
    are operator actions, named in our messages, never invoked here.

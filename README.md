@@ -1,10 +1,10 @@
 # local-ai-wrap
 
 Thin front-end/passthrough for local inference services. Clients talk to
-the wrapper; the wrapper starts the inference service on demand, forwards
-requests transparently (streaming included), stops the service after an
-idle timeout, and JSONL-logs every request with pp/tg/acceptance/memory
-pressure when the backend reports them.
+the wrapper; the wrapper starts managed inference services on demand, forwards
+requests transparently (streaming included), stops or unloads after an idle
+timeout, and JSONL-logs every request with pp/tg/acceptance/memory pressure
+when the backend reports them.
 
 Python 3.11+ stdlib only. Design decisions: [docs/DESIGN.md](docs/DESIGN.md).
 
@@ -43,20 +43,23 @@ GET  /wrap/runtime                        LM Studio supervisor, engine, server
 POST /wrap/services/<name>/start|stop|restart
 ```
 
-`/wrap/models` merges the wrapper's routing table with LM Studio's own index,
-so a model that is downloaded but claimed by nobody, or claimed by a backend
-whose engine cannot run it, is visible instead of silently unreachable.
+`/wrap/models` merges the wrapper's routing table with LM Studio's catalog
+(`catalog_source = "api" | "cli" | "auto"`), so a model that is downloaded but
+not configured for a backend, or refused by its current policy, is visible
+instead of silently unreachable.
 `/wrap/runtime` reports what LM Studio says about itself -- supervisor mode and
 version, the selected engine pack versus the policy, the REST server's port,
 whether this process started it, which model is resident and for how long, and
 anything loaded outside the wrapper. Both are read-only, both are gated by the
 same `admin_auth` switch as the rest of `/wrap/`, and neither can change
-anything: discovery costs one `lms` call per `snapshot_ttl_s`, not per request.
-An `lmstudio` backend is served on demand the same way a process backend is:
-the first request for a model loads it (bounded by `start_timeout_s`), `--ttl`
-puts it to sleep again, and the wrapper stops the REST server only if it started
-it. What LM Studio owns and what the wrapper owns -- and why there is no kill
-path -- is in [docs/LMSTUDIO.md](docs/LMSTUDIO.md).
+anything: discovery is cached per `snapshot_ttl_s`, not repeated per request.
+An `lmstudio` backend is served on demand: JIT stays off, and the first matching
+request asks `lms` to load the configured model with a TTL. LM Studio unloads it
+after inactivity; the wrapper's reaper is a backstop. A different request unloads
+the old model before loading the new one, but that switch does not yet drain an
+in-flight generation. There is no manual unload management endpoint; operators
+can use `lms unload <identifier>`. The wrapper stops the REST server only if it
+started it. Details and caveats are in [docs/LMSTUDIO.md](docs/LMSTUDIO.md).
 
 Asking to start or stop a backend the wrapper does not own is a 501 with a
 reason, not a 404 and not a silent success.

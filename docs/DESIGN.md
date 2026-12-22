@@ -12,13 +12,17 @@ heavy inference services run only while in demand.
 - **Demand = a proxied request.** Any request to a backend route starts
   that backend if stopped, waits for its health endpoint, then forwards.
   Concurrent requests during start share one start (per-backend lock).
+  LM Studio is the exception: its supervisor is not started by the wrapper;
+  with vendor JIT disabled, the router explicitly loads the configured model
+  through `lms` before forwarding.
 - **Idle stop is active.** A reaper thread stops a backend after
   `idle_timeout_s` with zero in-flight requests. Stop = Windows service
   stop (`sc.exe stop`) or process terminate for command backends.
   `idle_timeout_s = 0` means never auto-stop.
   An `lmstudio` backend has no process to stop: idle means `lms unload` of
   its own identifier, with `--ttl` at load as the primary and the reaper as
-  the backstop ([LMSTUDIO.md](LMSTUDIO.md)).
+  the backstop. A model switch unloads before loading, but currently does not
+  drain an in-flight generation first; see [LMSTUDIO.md](LMSTUDIO.md).
 - **Backends are config, not code.** Each `[[backends]]` entry: name,
   `base_url`, health path, and either `service_name` (Windows service,
   controlled via `sc.exe`) or `command` (argv list, spawned/terminated).
@@ -70,6 +74,7 @@ heavy inference services run only while in demand.
 
 ## Non-goals
 
-No request rewriting, no queueing/fairness beyond start-sharing, no
-model loading logic (the backend service owns its model), no TLS
-(terminate elsewhere if needed), no multi-host orchestration.
+No request rewriting, no queueing/fairness beyond start-sharing, no model
+loading logic for process/service backends (those services own their models),
+no TLS (terminate elsewhere if needed), no multi-host orchestration. LM
+Studio's model residency is explicitly orchestrated through its `lms` CLI.
