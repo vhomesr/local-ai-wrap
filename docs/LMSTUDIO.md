@@ -73,6 +73,36 @@ decode UTF-8 explicitly -- observed the hard way, when a box-drawing byte in
 killed; restarting it is an operator action unless `allow_daemon_restart =
 true` and the supervisor is `llmster` (a key this build still refuses).
 
+### Proving the CLI cannot do something
+
+`lms --help` is not an inventory. `daemon`, `status` and `version` all exist and
+none of the three is listed, so "I ran `--help` and did not see it" establishes
+nothing -- an earlier draft of this document made exactly that mistake about the
+just-in-time switch. Absence is probed two ways instead:
+
+1. **Does the command exist?** `lms <name> --help` echoes `Usage: lms <name>`
+   when it does, and falls back to the top-level usage when it does not. Asked of
+   the plausible names -- `config`, `settings`, `setting`, `preferences`,
+   `server settings`, `server config`, `models`, `hub`, `restore`, `restart`,
+   `limit`, `logs`, `mcp`, `agent` -- all are absent on 0.4.32+3; the hidden ones
+   that really exist are `daemon`, `status`, `version`.
+2. **Does the CLI know the concept at all?** `lms.exe` is a Node single-file
+   bundle with its JavaScript in plaintext -- strings from its own `--help` are
+   findable in the file -- so any capability the CLI implements leaves a literal
+   behind. Searching all 115 MB for `justInTime` and `just-in-time` finds neither.
+
+So just-in-time loading has no CLI write path, and on this build no REST one
+either: `GET /api/v0/settings`, `GET /api/v0/settings/just_in_time_model_loading`
+and `GET /api/v0` all answer `Unexpected endpoint or method`, and the REST surface
+is `/api/v0/models` plus `/v1/*`. The switch lives in
+`.internal/http-server-config.json`, a file the desktop app owns -- which is why
+the wrapper reads it and never writes it. Turning it off is Server Settings (or
+an operator editing that file; the app picks it up without a restart, verified by
+the wrapper's own server answering an unasked-for request with `No models loaded`
+instead of loading a model). A test runs both probes, so if a future `lms` grows
+`server settings --jit off`, the suite says so rather than this paragraph going
+quietly stale.
+
 ## Config contract
 
 `default` column is the proposed starting point; every row is configurable. A
@@ -488,6 +518,10 @@ No killing of processes the wrapper did not spawn. No GUI automation. No TLS.
 - Does `resident = "auto"` need a per-backend pin (`resident = "<key>"`) warm at
   startup, or is cold-start-on-first-request always acceptable given load times?
 - Should the wrapper expose LM Studio's `/v1/models` verbatim when JIT is off
-  (loaded-only), or synthesise the list from its own model table?
+  (loaded-only), or synthesise the list from its own model table? Measured on
+  this build: `/v1/models` and `/api/v0/models` both answer
+  `{"data": [], "object": "list"}` with nothing loaded, and there is no `/api/v0`
+  index or `/api/v0/settings` -- so a passthrough reports an empty catalogue for a
+  store of 14 models, which is the failure mode `/wrap/models` exists to remove.
 - `group` admission today is VRAM-count based; should it later consume
   `lms runtime survey --json` for device-level truth on multi-GPU boxes?

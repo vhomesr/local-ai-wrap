@@ -25,4 +25,7 @@ jobs:
       - name: Lint
         run: uv run --with "ruff>=0.6" ruff check .
       - name: Tests
-        run: uv run --with "pytest>=8" python -m pytest tests -q
+        # -rs: report skips. Two tests here are golden against an installed `lms`
+        # and skip without it, and a contract test that silently stops running
+        # reads as coverage while proving nothing.
+        run: uv run --with "pytest>=8" python -m pytest tests -q -rs

@@ -2,7 +2,10 @@
 
 Everything here runs without LM Studio installed: `lms` is replaced by a stub
 executable that replays the payloads verified against 0.4.32+3 (lms CLI
-8099d2a), and the file-based observations use a throwaway home directory.
+8099d2a), and the file-based observations use a throwaway home directory. The
+two tests at the end are the exception -- they are golden against the installed
+CLI when it is present and skip when it is not, because the flag contract and
+the absence of a settings command are the vendor's to change, not ours.
 """
 import http.client
 import json
@@ -1648,4 +1651,50 @@ def test_emitted_flags_still_exist_in_the_installed_cli():
         text = proc.stdout + proc.stderr
         for flag in flags:
             assert flag in text, f"`lms {' '.join(sub)} --help` has no {flag}"
+
+
+# Names a settings command might plausibly have been given. Absence is a claim
+# about the vendor, so it is re-probed rather than remembered: `lms --help` hides
+# commands (`daemon`, `status`, `version` are not listed), so a `--help` that
+# does not show something proves nothing. See docs/LMSTUDIO.md, "Proving the CLI
+# cannot do something".
+_ABSENT_COMMANDS = ("config", "settings", "setting", "preferences", "models",
+                    "hub", "restore", "restart", "limit", "logs", "mcp", "agent")
+_ABSENT_SUBCOMMANDS = (("server", "settings"), ("server", "config"))
+# The CLI is a Node bundle with plaintext JavaScript: its own help strings are
+# findable in the binary, so a capability it implements leaves a literal behind.
+_ABSENT_STRINGS = (b"justInTime", b"just-in-time")
+
+
+@pytest.mark.skipif(not Path(lmstudio.LmsRuntime().bin).exists(),
+                    reason="LM Studio is not installed on this machine")
+def test_the_installed_cli_still_has_no_write_path_for_the_jit_setting():
+    """The wrapper reads the JIT switch; nothing may write it.
+
+    If a future `lms` grows `server settings --jit off`, this fails and says so:
+    at that point the sanctioned path is the CLI's, the config file becomes
+    private state we have no business reading, and the reasoning in
+    docs/LMSTUDIO.md has to be redone. Reading 115 MB here is deliberate -- it is
+    the only way to ask the vendor whether it knows the word.
+    """
+    import subprocess
+
+    binary = lmstudio.LmStudioDriver(lmstudio.LmsRuntime()).argv[0]
+
+    def usage(*names):
+        proc = subprocess.run([binary, *names, "--help"], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              timeout=120)
+        return (proc.stdout + proc.stderr).lstrip()
+
+    for name in _ABSENT_COMMANDS:
+        assert not usage(name).startswith(f"Usage: lms {name}"), (
+            f"`lms {name}` exists now: docs/LMSTUDIO.md no longer describes the CLI")
+    for names in _ABSENT_SUBCOMMANDS:
+        assert not usage(*names).startswith(f"Usage: lms {' '.join(names)}"), (
+            f"`lms {' '.join(names)}` exists now: docs/LMSTUDIO.md is stale")
+    blob = Path(binary).read_bytes()
+    for needle in _ABSENT_STRINGS:
+        assert needle not in blob, (
+            f"{needle!r} appears in {binary}: the CLI may set the JIT switch itself")
 
