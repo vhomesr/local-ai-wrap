@@ -33,11 +33,19 @@ def _validate(cfg, offline: bool) -> tuple[list[str], list[str]]:
     errors, warnings = lmstudio.validate(cfg, obs)
     if obs.probed:
         engine = obs.engines.get("want") or {}
+        will = (obs.engines.get("vendor_selected")
+                or obs.engines.get("selected") or {})
+        # Both claims on one line: what the policy wants, and what LM Studio says
+        # it will load with. When they differ the word "drift" is the whole
+        # warning, so the pair has to be readable at a glance.
+        loads_on = (f"{will.get('name')}@{will.get('version')}"
+                    + (" per lms runtime ls" if obs.engines.get("vendor_selected")
+                       else " per preferences file")) if will else "unknown"
         print("  lmstudio: "
               f"supervisor={_mode(obs)}"
               f"{' ' + str(obs.supervisor.get('version')) if obs.supervisor.get('version') else ''}, "
               f"engine={engine.get('name')}@{engine.get('version')}"
-              f"{' (drift)' if obs.engines.get('drift') else ''}, "
+              f"{' (drift)' if obs.engines.get('drift') else ''} loads on {loads_on}, "
               f"server={'up' if obs.server.get('running') else 'down'} on "
               f"{obs.server.get('port', rt.server_port)}"
               f" [server_ownership={rt.server_ownership}], "

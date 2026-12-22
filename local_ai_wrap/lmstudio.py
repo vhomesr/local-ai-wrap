@@ -42,7 +42,20 @@ GGUF_ARCH_KEY = "general.architecture"
 # Only these `lms` invocations may be spawned. Deliberately a whitelist of
 # tuples rather than a denylist of verbs: `lms` grows subcommands between
 # releases and a denylist would fail open.
-READ_ONLY = {("ls",), ("ps",), ("daemon", "status"), ("server", "status")}
+#
+# `runtime ls` is here because it is the only way to ask LM Studio which engine
+# pack it will actually use: `lms runtime ls --help` has no `--json` and no quiet
+# mode (measured), so unlike the other four it prints a table and must be parsed
+# rather than decoded. `lms runtime select` is NOT here: selection is the
+# operator's decision, and `select` cannot pin a version anyway.
+READ_ONLY = {("ls",), ("ps",), ("daemon", "status"), ("server", "status"),
+             ("runtime", "ls")}
+
+# Commands this module names in an error or a remedy. Each one was typed at the
+# installed CLI and confirmed to exist (docs/LMSTUDIO.md, "Proving the CLI cannot
+# do something"); a golden test re-checks them, because a remedy that does not
+# exist is worse than no remedy -- it sends the operator somewhere that fails.
+NAMED_COMMANDS = {("runtime", "ls"), ("runtime", "select"), ("runtime", "get")}
 
 # Keys the design contract (docs/LMSTUDIO.md) names but this build does not
 # read. load_config refuses them with a message naming the phase, so a config
@@ -210,6 +223,43 @@ def _parse_json(text: str, what: str):
     raise LmsError(f"lms {what} did not print JSON: {text[:200]!r}")
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_MULTI_SPACE = re.compile(r"\s{2,}")
+_SELECTED_MARKS = {"✓", "✔", "x", "*", "true", "yes"}
+_PACK_VERSION = re.compile(r"\d+(\.\d+)*")
+
+
+def parse_runtime_ls(text: str) -> list[dict]:
+    """Parse `lms runtime ls`, which has no --json (measured on 0.4.32+3).
+
+    The table is aligned rather than delimited, so columns are runs of two or
+    more spaces and a row is anything holding `name@version`. The `SELECTED`
+    column holds a check mark for exactly the pack LM Studio will use -- the
+    vendor's own answer to "which engine is active", which the wrapper compares
+    against what it read out of the app's private preference file rather than
+    trusting either one alone. A row whose columns cannot be read is skipped:
+    one unparsable line must not lose the other 22.
+    """
+    rows: list[dict] = []
+    for raw in _ANSI.sub("", text).splitlines():
+        line = raw.strip()
+        if "@" not in line:
+            continue                                   # header, blank, banner
+        cols = [c.strip() for c in _MULTI_SPACE.split(line) if c.strip()]
+        pack, _, version = cols[0].rpartition("@")
+        if not pack or not _PACK_VERSION.fullmatch(version):
+            continue
+        selected, fmt = False, None
+        for col in cols[1:]:
+            if col.lower() in _SELECTED_MARKS:
+                selected = True
+            elif fmt is None:
+                fmt = col
+        rows.append({"pack": cols[0], "name": pack, "version": version,
+                     "selected": selected, "format": fmt})
+    return rows
+
+
 class LmsClient:
     """Spawns `lms` for status questions only."""
 
@@ -217,12 +267,14 @@ class LmsClient:
         self.rt = rt
         self.argv = list(argv) if argv is not None else [rt.bin]
 
-    def _run(self, subcommand: tuple[str, ...], *flags: str):
+    def _spawn(self, subcommand: tuple[str, ...], *flags: str) -> str:
+        """Run one whitelisted read-only `lms` call; return stdout as text."""
         if subcommand not in READ_ONLY:
             raise LmsError(
                 f"refusing to run `lms {' '.join(subcommand)}`: this module is "
                 "read-only (docs/LMSTUDIO.md phase 1)")
-        cmd = [*self.argv, *subcommand, *flags, "--json"]
+        cmd = [*self.argv, *subcommand, *flags]
+        what = " ".join(subcommand)
         try:
             # UTF-8 explicitly: `lms` writes it, while Python's default here is
             # the ANSI codepage -- a box-drawing byte in a status line would
@@ -237,13 +289,16 @@ class LmsClient:
         except OSError as e:
             raise LmsError(f"cannot run {self.argv[0]}: {e}") from None
         except subprocess.TimeoutExpired:
-            raise LmsError(f"lms {' '.join(subcommand)} timed out after "
+            raise LmsError(f"lms {what} timed out after "
                            f"{self.rt.timeout_s}s") from None
-        what = " ".join(subcommand)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             raise LmsError(f"lms {what} failed rc={proc.returncode}: {detail[:300]}")
-        return _parse_json(proc.stdout or "", what)
+        return proc.stdout or ""
+
+    def _run(self, subcommand: tuple[str, ...], *flags: str):
+        return _parse_json(self._spawn(subcommand, *flags, "--json"),
+                           " ".join(subcommand))
 
     # -- CLI probes
     def daemon_status(self) -> dict:
@@ -259,6 +314,10 @@ class LmsClient:
     def server_status(self) -> dict:
         out = self._run(("server", "status"))
         return out if isinstance(out, dict) else {"running": False}
+
+    def runtime_ls(self) -> list[dict]:
+        """Installed engine packs, as the table `lms runtime ls` prints them."""
+        return parse_runtime_ls(self._spawn(("runtime", "ls")))
 
     # -- file observations (no subprocess at all)
     def installed_engines(self) -> list[dict]:
@@ -398,6 +457,10 @@ class LmStudioDriver:
         # The REST server is runtime-wide, not per-backend, so ownership is one
         # flag for the process. What we did not start, we do not stop.
         self.server_started_by_us = False
+        # identifier -> the engine pack in effect when it was loaded. The engine is
+        # chosen at load time, so this is the only way to know a resident model is
+        # running on an engine the operator has since replaced.
+        self._loaded_engine: dict[str, dict] = {}
         # Reentrant: ensure_resident holds it across the whole read-decide-act
         # sequence, then calls load()/unload(), which take it again. One
         # mutation story at a time -- two threads switching the same identifier
@@ -490,6 +553,64 @@ class LmStudioDriver:
                 "request would load a model the wrapper did not ask for. Turn it "
                 'off in Server Settings, or set jit = "allow" if you mean it')
 
+    def engine_verdict(self) -> dict:
+        """Policy, installed packs, and what LM Studio says it will load with.
+
+        The `lms runtime ls` table costs one call; everything else here is a file
+        read. A failing table degrades to the preferences file rather than
+        blocking a load that would have worked: it is corroboration, not a gate.
+        """
+        rows = self.client.installed_engines()
+        vendor = None
+        try:
+            vendor = next((r for r in self.client.runtime_ls() if r["selected"]),
+                          None)
+        except LmsError:
+            pass
+        return engine_state(self.rt, rows, self.client.selected_engine(), vendor)
+
+    def assert_engine(self) -> dict:
+        """Refuse a load the engine policy cannot satisfy, before paying for it.
+
+        An uninstalled pack is fatal under every drift mode: `lms load` would fail
+        minutes later with a worse message, and the whole point of admission is
+        that the cheap answer comes first (docs/LMSTUDIO.md, Engine policy). Drift
+        is fatal only under `refuse` -- `reload` re-loads below, `ignore` proceeds
+        with the engine the operator selected by hand.
+        """
+        state = self.engine_verdict()
+        if not state["ok"]:
+            raise LmsError(state["why"] + (f"; remedy: {state['remedy']}"
+                                           if state["remedy"] else ""))
+        if state["drift"] and self.rt.engine_drift == "refuse":
+            want = state["want"] or {}
+            have = state["vendor_selected"] or state["selected"] or {}
+            raise LmsError(
+                f"engine drift: LM Studio will load with "
+                f"{have.get('name')}@{have.get('version')}, policy wants "
+                f"{want.get('name')}@{want.get('version')}. Choose the engine in "
+                f"LM Studio (`lms runtime ls`, then `lms runtime select <alias>`), "
+                'or set engine_drift = "ignore" to accept the operator\'s choice '
+                'or "reload" to unload and load again under it')
+        return state
+
+    def _needs_reload(self, identifier: str, state: dict) -> bool:
+        """True when the selected engine changed since we loaded this identifier.
+
+        The pack is chosen when the model loads, so a resident model runs on the
+        engine that was current then -- not the one the operator picked
+        afterwards. Only `reload` asks; the others either refuse above or have
+        said they do not care.
+        """
+        if self.rt.engine_drift != "reload":
+            return False
+        loaded = self._loaded_engine.get(identifier)
+        truth = state.get("vendor_selected") or state.get("selected")
+        if not loaded or not truth:
+            return False
+        return ((truth.get("name"), truth.get("version"))
+                != (loaded.get("name"), loaded.get("version")))
+
     def row_for(self, identifier: str, rows: list[dict] | None = None) -> dict | None:
         """Our own `lms ps` row, or None. `ps` is the only truth about residency."""
         rows = self.client.ps() if rows is None else rows
@@ -503,6 +624,7 @@ class LmStudioDriver:
         the CLI prompt, and a prompt inside a service is a hang.
         """
         self.assert_jit()
+        state = self.assert_engine()
         key = _name(model_key, "model_key")
         ident = _name(identifier, "identifier: without it two instances of one "
                                   "model are indistinguishable, and unload becomes "
@@ -523,7 +645,14 @@ class LmStudioDriver:
             raise LmsError(f"cannot load {key!r} as {ident!r}: {e}") from None
         flags += ["--identifier", ident, "-y"]
         with self._lock:
-            return self._exec(("load",), key, *flags, timeout_s=timeout_s)
+            out = self._exec(("load",), key, *flags, timeout_s=timeout_s)
+            # Remember the engine this model is actually running on -- the one
+            # selected now, not the one the policy asked for, since under
+            # engine_drift = "ignore" those may differ.
+            self._loaded_engine[ident] = (state.get("vendor_selected")
+                                          or state.get("selected")
+                                          or state.get("want") or {})
+            return out
 
     def unload(self, identifier: str, timeout_s=None) -> str:
         """`lms unload <identifier>` -- never `--all`, never an unnamed unload.
@@ -536,7 +665,10 @@ class LmStudioDriver:
                                   "prompts, and --all would evict models this "
                                   "wrapper does not own")
         with self._lock:
-            return self._exec(("unload",), ident, timeout_s=timeout_s)
+            out = self._exec(("unload",), ident, timeout_s=timeout_s)
+            # No longer resident, so no longer tied to the engine it loaded on.
+            self._loaded_engine.pop(ident, None)
+            return out
 
     def drain(self, identifier: str, timeout_s: float = 30.0, in_flight=None,
               poll_s: float = 0.5) -> bool:
@@ -576,10 +708,17 @@ class LmStudioDriver:
         """
         with self._lock:
             self.assert_jit()
+            # Only `reload` needs the engine question before deciding to keep a
+            # resident model; the other two modes answer it inside load(), so the
+            # common path pays one `lms runtime ls` rather than two.
+            state = self.engine_verdict() if self.rt.engine_drift == "reload" else None
             rows = self.client.ps()
             row = self.row_for(identifier, rows)
+            action = "loaded"
             if row is not None and row.get("modelKey") == model_key:
-                return {"action": "kept", "row": row}
+                if state is None or not self._needs_reload(identifier, state):
+                    return {"action": "kept", "row": row}
+                action = "reloaded"        # same model, an engine it did not load on
             mine = set(ours) | {identifier}
             foreign = [r for r in rows if r.get("identifier") not in mine]
             if foreign and not allow_foreign:
@@ -601,7 +740,7 @@ class LmStudioDriver:
             while True:
                 row = self.row_for(identifier)
                 if row is not None and row.get("modelKey") == model_key:
-                    return {"action": "loaded", "row": row}
+                    return {"action": action, "row": row}
                 if time.time() >= deadline:
                     break
                 self.sleep(min(self.poll_s, max(0.0, deadline - time.time())))
@@ -663,16 +802,28 @@ def best_engine(engines: list[dict], cuda_family: str) -> dict | None:
     return None
 
 
-def engine_state(rt: LmsRuntime, engines: list[dict], selected: dict | None) -> dict:
+def engine_state(rt: LmsRuntime, engines: list[dict], selected: dict | None,
+                 vendor_selected: dict | None = None) -> dict:
     """What the engine policy wants, what is selected, and the gap between them.
 
-    Phase 1 only reports. The remedy is printed as the command an operator runs;
-    the wrapper never invokes it.
+    Two sources say what is selected, and they are not the same kind of thing:
+    `selected` is the app's private `backend-preferences-v2.json`, `vendor_selected`
+    is the check mark in `lms runtime ls`. The table is what LM Studio will load
+    with, so drift is measured against it when present and against the file
+    otherwise; when the two disagree, that is reported rather than resolved -- a
+    hand-edited preferences file is the operator's, not ours to overrule.
+
+    Reports only. The remedy is printed as the command an operator runs; the
+    wrapper never invokes it (`select` cannot pin a version anyway -- it takes an
+    alias or `--latest`, so an exact pin can only be installed and then chosen in
+    the app).
     """
     state: dict[str, Any] = {"policy": rt.engine, "cuda_family": rt.cuda_family,
                              "installed_count": len(engines), "drift": False,
                              "ok": True, "why": None, "want": None,
-                             "selected": selected, "remedy": None}
+                             "selected": selected,
+                             "vendor_selected": vendor_selected,
+                             "conflict": None, "remedy": None}
     if not engines:
         state["ok"] = False
         state["why"] = f"no llama.cpp engine packs under {rt.packs_dir}"
@@ -686,9 +837,9 @@ def engine_state(rt: LmsRuntime, engines: list[dict], selected: dict | None) -> 
             state["ok"] = False
             state["why"] = (f"engine pack missing: {name}@{version} "
                             f"(not installed under {rt.packs_dir})")
-            state["remedy"] = f"lms runtime select {name}   # after installing it"
+            state["remedy"] = f"lms runtime get {name}@{version}"
         else:
-            state["remedy"] = f"lms runtime select {name} --version {version}"
+            state["remedy"] = f"lms runtime select {name}"
     elif rt.engine.startswith(PACK_PREFIX):
         family = [e for e in engines if e["name"] == rt.engine]
         want = sorted(family, key=lambda e: (_version_key(e["version"]),),
@@ -697,6 +848,7 @@ def engine_state(rt: LmsRuntime, engines: list[dict], selected: dict | None) -> 
         if not family:
             state["ok"] = False
             state["why"] = f"engine pack family not installed: {rt.engine}"
+            state["remedy"] = f"lms runtime get {rt.engine}"
         else:
             state["remedy"] = f"lms runtime select {rt.engine}"
     else:
@@ -707,11 +859,20 @@ def engine_state(rt: LmsRuntime, engines: list[dict], selected: dict | None) -> 
             state["why"] = (f"no installed engine matches cuda_family = "
                             f"{rt.cuda_family!r}; have "
                             f"{sorted({e['device'] for e in engines})}")
+            state["remedy"] = f"lms runtime get llama.cpp:{rt.cuda_family}"
         else:
             state["remedy"] = f"lms runtime select {want['name']}"
-    if state["want"] and selected:
-        state["drift"] = (selected.get("name") != state["want"]["name"]
-                          or selected.get("version") != state["want"].get("version"))
+    truth = vendor_selected or selected
+    if vendor_selected and selected and (
+            vendor_selected.get("name") != selected.get("name")
+            or vendor_selected.get("version") != selected.get("version")):
+        state["conflict"] = (f"{selected.get('name')}@{selected.get('version')} "
+                             "per backend-preferences-v2.json, "
+                             f"{vendor_selected.get('name')}@"
+                             f"{vendor_selected.get('version')} per `lms runtime ls`")
+    if state["want"] and truth:
+        state["drift"] = (truth.get("name") != state["want"]["name"]
+                          or truth.get("version") != state["want"].get("version"))
     return state
 
 
@@ -726,6 +887,7 @@ class Observation:
     loaded: list[dict] = field(default_factory=list)
     engines: dict = field(default_factory=dict)
     engine_rows: list = field(default_factory=list)
+    runtime_ls_rows: list = field(default_factory=list)
     settings: dict = field(default_factory=dict)
     cli_prefs: dict = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
@@ -760,16 +922,25 @@ def observe(rt: LmsRuntime, client: LmsClient) -> Observation:
     obs.cli_prefs = client.cli_prefs()
     rows = client.installed_engines()
     obs.engine_rows = rows
-    obs.engines = engine_state(rt, rows, client.selected_engine())
+
+    def with_engines(vendor: dict | None = None) -> Observation:
+        # Engine state is computed last so the check mark from `lms runtime ls`
+        # can be compared with the preferences file instead of one of them being
+        # trusted blindly. The daemon-down path has no table to read, so it gets
+        # the file-derived answer alone.
+        obs.engines = engine_state(rt, rows, client.selected_engine(), vendor)
+        return obs
+
     try:
         obs.supervisor = client.daemon_status()
     except LmsError as e:
         obs.errors.append(str(e))
-        return obs
+        return with_engines()
     if not obs.running:
-        return obs                       # do not wake the daemon for ls/ps/server
+        return with_engines()            # do not wake the daemon for ls/ps/server
     for label, probe in (("ls", client.ls), ("ps", client.ps),
-                         ("server status", client.server_status)):
+                         ("server status", client.server_status),
+                         ("runtime ls", client.runtime_ls)):
         try:
             result = probe()
         except LmsError as e:
@@ -779,10 +950,13 @@ def observe(rt: LmsRuntime, client: LmsClient) -> Observation:
             obs.store = result
         elif label == "ps":
             obs.loaded = result
+        elif label == "runtime ls":
+            obs.runtime_ls_rows = result
         else:
             obs.server = result
     obs.probed = True
-    return obs
+    return with_engines(next((r for r in obs.runtime_ls_rows if r["selected"]),
+                             None))
 
 
 # --- views -----------------------------------------------------------------
@@ -1195,20 +1369,33 @@ def validate(cfg: Config, obs: Observation | None = None) -> tuple[list[str], li
             warnings.append(f"{where}: idle_timeout_s = 0 means this backend's "
                             "models are never evicted by the wrapper")
 
-    # Engine packs are on disk whether or not the supervisor is running.
+    # Engine packs are on disk whether or not the supervisor is running. When it
+    # is running, obs.engines also knows what `lms runtime ls` says will be used,
+    # which is the answer that matters -- so validate reports on that one.
     client = LmsClient(rt)
     engines = client.installed_engines()
-    state = engine_state(rt, engines, client.selected_engine())
-    if obs is None:
-        if not state["ok"]:
-            errors.append(f"engine policy: {state['why']}")
-        elif state["drift"]:
-            warnings.append(f"engine drift: LM Studio has "
-                            f"{(state['selected'] or {}).get('name')}@"
-                            f"{(state['selected'] or {}).get('version')} selected, "
-                            f"policy wants {(state['want'] or {}).get('name')}@"
-                            f"{(state['want'] or {}).get('version')}; this build "
-                            f"does not select engines (run: {state['remedy']})")
+    state = (obs.engines if obs is not None
+             else engine_state(rt, engines, client.selected_engine()))
+    if not state["ok"]:
+        errors.append(f"engine policy: {state['why']}"
+                      + (f"; remedy: {state['remedy']}" if state["remedy"] else ""))
+    elif state["drift"]:
+        have = state["vendor_selected"] or state["selected"] or {}
+        want = state["want"] or {}
+        consequences = {"refuse": "loads will be refused until the two agree",
+                        "reload": "the resident model will be unloaded and loaded "
+                                  "again on the selected engine",
+                        "ignore": "models will load on the operator's engine"}
+        warnings.append(
+            f"engine drift: LM Studio will load with {have.get('name')}@"
+            f"{have.get('version')}, policy wants {want.get('name')}@"
+            f"{want.get('version')}; engine_drift = {rt.engine_drift!r} means "
+            f"{consequences[rt.engine_drift]} (an operator selects it with "
+            f"{state['remedy']})")
+    if state.get("conflict"):
+        warnings.append(
+            f"engine selection is ambiguous: {state['conflict']}; the table wins, "
+            "because that is what LM Studio loads with")
 
     if obs is None:
         return errors, warnings

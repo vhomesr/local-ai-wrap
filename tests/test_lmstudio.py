@@ -102,7 +102,7 @@ class FakeClient:
 
     def __init__(self, store=None, loaded=None, supervisor=DAEMON_RUNNING_DESKTOP,
                  server=SERVER_UP, engines=None, selected=None, settings=None,
-                 prefs=None):
+                 prefs=None, runtime_rows=None):
         self.store = [] if store is None else store
         self.loaded = [] if loaded is None else loaded
         self.supervisor = supervisor
@@ -113,6 +113,9 @@ class FakeClient:
             "name": PACK_CUDA12, "version": "2.89.0"}
         self.settings = {"justInTimeModelLoading": False} if settings is None else settings
         self.prefs = {} if prefs is None else prefs
+        # None means "agree with `selected`": the file and the table say the same
+        # thing unless a test deliberately makes them disagree.
+        self.runtime_rows = runtime_rows
         self.calls = []
 
     def daemon_status(self):
@@ -136,6 +139,23 @@ class FakeClient:
 
     def selected_engine(self):
         return self.selected
+
+    def runtime_ls(self):
+        """The `lms runtime ls` table, derived from `selected` unless overridden.
+
+        Deriving it keeps the two sources of "what is selected" agreeing by
+        default, so a test that does not care about engines is not accidentally
+        testing drift; pass `runtime_rows` to make them disagree on purpose.
+        """
+        self.calls.append("runtime ls")
+        if self.runtime_rows is not None:
+            return list(self.runtime_rows)
+        return [{"pack": f"{e['name']}-{e['version']}", "name": e["name"],
+                 "version": e["version"], "format": "GGUF",
+                 "selected": (e["name"], e["version"])
+                             == ((self.selected or {}).get("name"),
+                                 (self.selected or {}).get("version"))}
+                for e in self.engines]
 
     def server_settings(self):
         return dict(self.settings)
@@ -1269,6 +1289,12 @@ def make_driver(tmp_path, client=None, argv=None, **runtime_kw):
     the machine running it happens to have installed.
     """
     rt = lmstudio.LmsRuntime(home=str(make_home(tmp_path)), **runtime_kw)
+    if client is None and argv is None:
+        # The load path reads `lms runtime ls` as well now, so a driver built here
+        # with a real client and no argv would spawn the installed LM Studio. The
+        # suite must never touch it: this argv prints nothing and exits 0, which
+        # every read probe treats as "no information" rather than as an error.
+        argv = [sys.executable, "-c", "raise SystemExit(0)"]
     return lmstudio.LmStudioDriver(rt, client=client, argv=argv)
 
 
@@ -1296,11 +1322,16 @@ def test_load_builds_the_verified_command(tmp_path):
     with pytest.raises(lmstudio.LmsError):        # the stub knows no mutating verbs
         driver.load("model-x", "wrap-lmstudio", ttl_s=900, context_length=4096,
                     gpu="0.7", parallel=2)
-    logged = (tmp_path / "calls.log").read_text(encoding="utf-8").strip()
+    logged = [line.strip() for line in
+              (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+              if line.strip()]
     # The exact vector `lms load --help` documents -- and no --json, which only
-    # the status subcommands document (docs/LMSTUDIO.md, Driver seam).
-    assert logged == ("load model-x -c 4096 --gpu 0.7 --parallel 2 --ttl 900 "
-                      "--identifier wrap-lmstudio -y")
+    # the status subcommands document (docs/LMSTUDIO.md, Driver seam). The engine
+    # check runs first, so the table is the first thing this driver asked for.
+    assert logged[0] == "runtime ls"
+    assert logged[-1] == ("load model-x -c 4096 --gpu 0.7 --parallel 2 --ttl 900 "
+                          "--identifier wrap-lmstudio -y")
+    assert not any("--json" in line for line in logged)
 
 
 @pytest.mark.parametrize("kwargs,fragment", [
@@ -1633,6 +1664,175 @@ def test_a_second_backend_is_not_treated_as_our_own_residency(tmp_path):
     Wrap(cfg, lms=FakeClient(store=[ls_record()]), driver=driver).ensure_resident(
         cfg.backends[1], MODEL)
     assert driver.last_ensure.get("ours", ()) == (), driver.last_ensure
+
+
+# --- engine policy ----------------------------------------------------------
+
+# Verbatim from `lms runtime ls` on the box (0.4.32+3, CLI 8099d2a), trimmed to
+# four of the 23 packs. There is no `--json` for this command, so this table *is*
+# the contract for "which engine will LM Studio load with".
+RUNTIME_LS_TABLE = """
+LLM ENGINE                                        SELECTED    MODEL FORMAT
+llama.cpp-win-x86_64-avx2@2.86.1                                  GGUF
+llama.cpp-win-x86_64-nvidia-cuda-avx2@2.89.0                      GGUF
+llama.cpp-win-x86_64-nvidia-cuda12-avx2@2.89.0                    GGUF
+llama.cpp-win-x86_64-nvidia-cuda13-avx2@2.89.0       ✓            GGUF
+"""
+
+
+def _two_cuda_packs():
+    return [{"name": PACK_CUDA12, "version": "2.89.0", "device": "cuda12", "path": "a"},
+            {"name": PACK_CUDA13, "version": "2.89.0", "device": "cuda13", "path": "b"}]
+
+
+def test_parse_runtime_ls_reads_the_measured_table():
+    rows = lmstudio.parse_runtime_ls(RUNTIME_LS_TABLE)
+    assert [r["version"] for r in rows] == ["2.86.1", "2.89.0", "2.89.0", "2.89.0"]
+    assert [r["selected"] for r in rows] == [False, False, False, True]
+    assert rows[0] == {"pack": f"{PACK_CPU}@2.86.1", "name": PACK_CPU,
+                       "version": "2.86.1", "selected": False, "format": "GGUF"}
+    assert rows[-1]["name"] == PACK_CUDA13
+
+
+def test_parse_runtime_ls_ignores_everything_that_is_not_a_row():
+    assert lmstudio.parse_runtime_ls("") == []
+    assert lmstudio.parse_runtime_ls("LLM ENGINE   SELECTED   MODEL FORMAT") == []
+    assert lmstudio.parse_runtime_ls("contact ops@example.com for the pack") == []
+    # `lms version` decorates with ANSI colours; the table may one day too.
+    rows = lmstudio.parse_runtime_ls("\x1b[38;5;166mllama.cpp-x@1.0\x1b[0m   ✓   GGUF")
+    assert rows == [{"pack": "llama.cpp-x@1.0", "name": "llama.cpp-x",
+                     "version": "1.0", "selected": True, "format": "GGUF"}]
+
+
+def test_runtime_ls_is_read_only_and_never_asks_for_json(tmp_path, monkeypatch):
+    """`lms runtime ls --help` has no --json: passing it would be an error exit."""
+    import subprocess as sp
+
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        return sp.CompletedProcess(cmd, 0, RUNTIME_LS_TABLE, "")
+
+    monkeypatch.setattr(lmstudio.subprocess, "run", fake_run)
+    binary = str(tmp_path / "lms.exe")
+    client = lmstudio.LmsClient(lmstudio.LmsRuntime(bin=binary))
+    assert client.runtime_ls()[-1]["name"] == PACK_CUDA13
+    assert calls == [[binary, "runtime", "ls"]], calls
+    # and the read side still cannot reach the write side of `runtime`
+    for sub in (("runtime", "select"), ("runtime", "remove"), ("runtime", "get")):
+        with pytest.raises(lmstudio.LmsError):
+            client._spawn(*sub)
+
+
+def test_a_pack_the_policy_names_is_refused_before_the_load_is_issued(tmp_path):
+    """`engine pack missing` is fatal under every drift mode, and cheap.
+
+    The alternative is discovering it three minutes into `lms load` on a 22 GiB
+    model, from a message written by somebody else's engine.
+    """
+    driver = make_driver(tmp_path, client=FakeClient(engines=_two_cuda_packs()[:1]),
+                         engine=f"{PACK_CUDA13}@9.9.9")
+    calls = []
+    driver._exec = fake_lms(driver, calls)
+    with pytest.raises(lmstudio.LmsError) as exc:
+        driver.load(MODEL, "wrap-lmstudio", ttl_s=60)
+    assert "engine pack missing" in str(exc.value)
+    assert "lms runtime get" in str(exc.value)      # a remedy that exists
+    assert calls == []                              # nothing reached the CLI
+
+
+def test_engine_drift_refuses_only_under_refuse(tmp_path):
+    client = FakeClient(engines=_two_cuda_packs(),
+                        selected={"name": PACK_CUDA12, "version": "2.89.0"})
+    refused = make_driver(tmp_path, client=client, cuda_family="auto",
+                          engine_drift="refuse")
+    calls = []
+    refused._exec = fake_lms(refused, calls)
+    with pytest.raises(lmstudio.LmsError) as exc:
+        refused.load(MODEL, "wrap-lmstudio", ttl_s=60)
+    assert "engine drift" in str(exc.value) and calls == []
+
+    accepted = make_driver(tmp_path, client=client, cuda_family="auto",
+                           engine_drift="ignore")
+    accepted._exec = fake_lms(accepted)
+    accepted.load(MODEL, "wrap-lmstudio", ttl_s=60)
+    # What we remember is what LM Studio loaded on, not what the policy wanted.
+    assert accepted._loaded_engine["wrap-lmstudio"]["name"] == PACK_CUDA12
+
+
+def test_an_engine_change_reloads_a_resident_model(tmp_path):
+    """The pack is chosen at load time, so a resident model keeps the old one."""
+    client = FakeClient(engines=_two_cuda_packs(), loaded=[ps_record(MODEL)],
+                        selected={"name": PACK_CUDA13, "version": "2.89.0"})
+    driver = make_driver(tmp_path, client=client, cuda_family="auto",
+                         engine_drift="reload")
+    calls = []
+    driver._exec = fake_lms(driver, calls)
+    driver._loaded_engine["wrap-lmstudio"] = {"name": PACK_CUDA12, "version": "2.89.0"}
+    out = driver.ensure_resident("wrap-lmstudio", MODEL, ttl_s=60)
+    assert out["action"] == "reloaded"
+    assert ("unload", "wrap-lmstudio") in calls      # never two, even for a reload
+    assert driver._loaded_engine["wrap-lmstudio"]["name"] == PACK_CUDA13
+
+
+def test_a_resident_model_is_not_churned_without_a_reason(tmp_path):
+    client = FakeClient(engines=_two_cuda_packs(), loaded=[ps_record(MODEL)],
+                        selected={"name": PACK_CUDA13, "version": "2.89.0"})
+    driver = make_driver(tmp_path, client=client, cuda_family="auto",
+                         engine_drift="reload")
+    calls = []
+    driver._exec = fake_lms(driver, calls)
+    driver._loaded_engine["wrap-lmstudio"] = {"name": PACK_CUDA13, "version": "2.89.0"}
+    assert driver.ensure_resident("wrap-lmstudio", MODEL, ttl_s=60)["action"] == "kept"
+    assert calls == []
+    # `ignore` said it did not care about engines, so it must not reload either.
+    driver._loaded_engine["wrap-lmstudio"] = {"name": PACK_CUDA12, "version": "2.89.0"}
+    driver.rt.engine_drift = "ignore"
+    assert driver.ensure_resident("wrap-lmstudio", MODEL, ttl_s=60)["action"] == "kept"
+    assert calls == []
+
+
+def test_the_two_engine_sources_disagreeing_is_reported_not_resolved(tmp_path):
+    """The preferences file and `lms runtime ls` are different claims.
+
+    The table is what loads, so drift is measured against it -- but a hand-edited
+    preferences file is the operator's, so the disagreement is surfaced rather
+    than silently fixed or ignored.
+    """
+    table = [{"pack": f"{PACK_CUDA13}-2.89.0", "name": PACK_CUDA13,
+              "version": "2.89.0", "format": "GGUF", "selected": True}]
+    client = FakeClient(store=[ls_record(MODEL)], engines=_two_cuda_packs(),
+                        selected={"name": PACK_CUDA12, "version": "2.89.0"},
+                        runtime_rows=table)
+    obs = observe(LmsRuntime(), client)
+    assert obs.engines["conflict"] and PACK_CUDA13 in obs.engines["conflict"]
+    assert obs.engines["drift"] is False        # policy wants cuda13, table says cuda13
+    errors, warnings = validate(lm_config(tmp_path), obs)
+    assert errors == []
+    assert any("ambiguous" in w for w in warnings), warnings
+
+
+@pytest.mark.skipif(not Path(lmstudio.LmsRuntime().bin).exists(),
+                    reason="LM Studio is not installed on this machine")
+def test_every_command_this_module_names_exists_in_the_installed_cli():
+    """A remedy that does not exist is worse than no remedy at all.
+
+    Operators are told to run these. `lms --help` cannot be trusted to list
+    commands (`daemon`, `status` and `version` are hidden), so each one is asked
+    directly instead -- which is how `lms runtime select --version` was caught:
+    the flag never existed, and the message sent operators somewhere that fails.
+    """
+    import subprocess
+
+    binary = lmstudio.LmStudioDriver(lmstudio.LmsRuntime()).argv[0]
+    for sub in lmstudio.NAMED_COMMANDS:
+        proc = subprocess.run([binary, *sub, "--help"], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              timeout=120)
+        text = (proc.stdout + proc.stderr).lstrip()
+        assert text.startswith(f"Usage: lms {' '.join(sub)}"), (
+            f"`lms {' '.join(sub)}` does not exist, but our messages name it")
 
 
 @pytest.mark.skipif(not Path(lmstudio.LmsRuntime().bin).exists(),

@@ -55,7 +55,7 @@ models = ["strata-qwen4"]
 # jit               = "require_off"  # a client request must not be able to load
 # engine            = "latest-cuda"  # or "llama.cpp-win-x86_64-nvidia-cuda13-avx2"
 # cuda_family       = "auto"     # auto | cpu | vulkan | 11 | 12 | 13
-# engine_drift      = "reload"   # reload | refuse | ignore (acted on in phase 3)
+# engine_drift      = "reload"   # reload | refuse | ignore, checked before lms load
 # # Architectures no installed llama.cpp pack implements. Models that have them
 # # are refused here at check-config instead of failing at load time, because an
 # # unimplemented architecture fails -- it does not degrade. The wrapper also

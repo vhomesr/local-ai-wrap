@@ -16,7 +16,7 @@ inside a daemon the wrapper must never kill. So ownership is split:
 | --- | --- | --- |
 | The daemon (supervisor) | LM Studio | desktop app or `llmster`; wrapper observes only |
 | Engine packs (install/update/delete) | LM Studio | its own provisioning; wrapper never writes packs |
-| Engine *selection* | wrapper, among installed packs | `lms runtime select`, policy-driven |
+| Engine *selection* | LM Studio | read from `lms runtime ls`; the wrapper refuses or reloads, never selects |
 | Which model is resident | **wrapper** | `lms load` / `lms unload` |
 | When a model sleeps | LM Studio, verified by wrapper | `--ttl` at load + the existing reaper |
 | HTTP server up/down | **wrapper** | `lms server start` / `stop` |
@@ -184,9 +184,10 @@ milliseconds, while discovering it during a 22 GiB load costs minutes and a
 crash. `lms load` returning success without the identifier appearing in
 `lms ps` is treated as a failure, not as luck.
 
-Not in the loop yet, by design: `resolve_engine_policy()` (phase 3) and the
-`--estimate-only` pre-flight against `vram_budget_mib` (phase 4), both of which
-belong between the JIT assertion and the load.
+Now in the loop: the engine check (`assert_engine`, between the JIT assertion and
+the load) and, under `engine_drift = "reload"`, the unload-and-load again when the
+selected pack changed since this identifier was loaded. Still outside it: the
+`--estimate-only` pre-flight against `vram_budget_mib` (phase 4).
 
 `ensure_down()`: wait until `queued == 0 && status == "idle"` and the wrapper
 has no in-flight request (bounded by `drain_timeout_s`), then
@@ -251,18 +252,36 @@ The record the reconciler consumes, from a real load:
 
 ## Engine policy
 
-`engine = "latest-cuda"` resolves at reconcile time: scan
-`<home>/extensions/backends/llama.cpp-win-x86_64-*` for available families and
-versions, rank by `cuda_family`, compare with the app's current selection, and
-on mismatch run `lms runtime select` -- the sanctioned write path. The wrapper
-never edits `backend-preferences-v2.json`; reading it for drift detection is
-observation, not an API.
+`engine = "latest-cuda"` resolves at load time from the packs on disk:
+`<home>/extensions/backends/llama.cpp-win-x86_64-*`, ranked by `cuda_family`.
+What LM Studio will actually load with is read from two places, because they are
+two different kinds of claim: `backend-preferences-v2.json` (what the app means
+to use) and the `SELECTED` check mark in `lms runtime ls` (what the daemon
+reports it will use). That command has no `--json` and no quiet mode -- measured,
+not assumed -- so its table is parsed rather than decoded. Drift is measured
+against the table when present, against the file otherwise; when the two
+disagree the readout says `conflict` and the wrapper does not pick a winner. A
+hand-edited preferences file is the operator's, not ours to overrule.
 
-`engine_drift` decides what happens next: `reload` (unload the resident model,
-reload on the new engine, log `reengine`), `refuse` (fail `ensure_up` until an
-operator acknowledges), or `ignore`. A missing pack directory fails with
-`engine pack missing: <name>@<ver>` plus the `lms runtime get` remedy, and
-never silently substitutes another engine.
+`lms runtime select` is never run here, and could not do the job anyway: it takes
+`[alias]` or `--latest` and has **no** `--version` (`lms runtime select --help`),
+so the CLI cannot pin the exact pack a policy names. `lms runtime get` is not run
+either -- it reaches the network. Both are named in messages as things an operator
+does.
+
+`engine_drift` is what the wrapper does with the gap, checked inside the driver
+before `lms load` is ever reached:
+
+| Mode | Behaviour |
+| --- | --- |
+| `refuse` | the load is refused: `engine drift: LM Studio will load with X@v, policy wants Y@v` |
+| `reload` | if the selected pack changed since this identifier was loaded, unload and load it again -- `resident` with `action: reloaded`. The pack is chosen when a model loads, so a resident model otherwise keeps running on an engine that no longer exists in the policy |
+| `ignore` | load on the operator's engine, and remember that we did |
+
+A pack the policy names that is not installed is fatal under every mode --
+`engine pack missing: <name>@<ver>; remedy: lms runtime get <name>@<ver>` --
+because an unimplemented architecture fails rather than degrades, so quietly
+substituting another engine is the one outcome that must never happen.
 
 Pin-by-default is not paranoia here: during this design the app self-updated
 0.4.31 -> 0.4.32+3, installed `nvidia-cuda-avx2@2.89.0` and
@@ -463,12 +482,13 @@ model and identifier it found. `unload drain timeout` is not an error: it is
 the `busy` outcome of a refused unload, logged rather than raised, because
 cutting a generation short would be worse than waiting for the next tick.
 
-Still to arrive: `engine pack missing <name>@<ver>` in the load path (phase 3)
-and `guardrail refused load` / `vram budget exceeded (need X, budget Y)`
-(phase 4).
+Still to arrive: `guardrail refused load` and `vram budget exceeded (need X,
+budget Y)` (phase 4). `engine pack missing: <name>@<ver>; remedy: lms runtime get
+<name>@<ver>` arrived with the engine check, and is fatal under every drift mode.
 
 Every action the driver takes is written to the metrics log so an operator can
-reconstruct a night from the file alone: `resident` (`action`: `loaded`),
+reconstruct a night from the file alone: `resident` (`action`: `loaded`, or
+`reloaded` when the selected engine changed under a resident model),
 `idle_stop` (`reason`: `reaper`, `outcome`: `unloaded`/`busy`/`absent`,
 `idle_for_s`), `sleep` (`reason`: `evicted`/`switch`, `resident_for_s` -- the
 model left without an unload of ours), `server_stop` (`reason`: `idle`),
@@ -494,7 +514,15 @@ server is behaving oddly, and `resident`, which is what is warm right now.
    `modelKey` whose identifier ends in `.gguf` is a projector or fragment and
    should not be routable, and a `path` that resolves to no bytes should be
    reported as *unverifiable* (a hub/virtual entry) rather than *missing*.
-3. **Engine policy** with drift modes and reload-on-engine-change.
+3. **Engine policy, read side. Done.** `lms runtime ls` is parsed for the
+   `SELECTED` check mark (no `--json` exists for it), drift is measured against
+   that rather than against the app's preferences file alone, a disagreement
+   between the two is reported as `conflict`, `engine pack missing` refuses before
+   `lms load`, and `engine_drift` is acted on: `refuse`, `reload` (unload and load
+   again when the selected pack changed since this identifier loaded), `ignore`.
+   Deliberately not done: running `select` or `get`. `select` takes `[alias]` or
+   `--latest` with no way to pin a version, and `get` reaches the network -- both
+   are operator actions, named in our messages, never invoked here.
 4. **Cross-backend admission groups** (LM Studio vs PolyStrata vs Strata on one
    GPU) plus `--estimate-only` pre-flight against `vram_budget_mib`.
 5. **Hardening.** Mostly landed with phase 2: a golden test parses
