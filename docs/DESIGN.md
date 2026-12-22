@@ -36,7 +36,12 @@ heavy inference services run only while in demand.
 - **Passthrough is transparent.** Method, path, query, headers (minus
   hop-by-hop), body forwarded as-is; status/headers/body streamed back.
   The wrapper never rewrites inference payloads. It only *reads* the
-  response tail for metrics when it is JSON/SSE.
+  response tail for metrics when it is JSON/SSE. Model discovery is the
+  exception: consumer `GET /v1/models` should query backend catalogs live,
+  apply backend namespaces, and return a consolidated list of models reachable
+  through the proxy. This JIT discovery adapter is not implemented yet; today
+  `/v1/models` is forwarded unchanged. `/wrap/models` remains a separate
+  management readout.
 - **Metrics JSONL, append-only.** One line per proxied request:
   timestamps, backend, model, path, status, latency, ttft (first byte),
   prompt/completion tokens, pp/tg tok/s and draft acceptance when the

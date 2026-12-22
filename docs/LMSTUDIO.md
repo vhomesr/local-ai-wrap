@@ -15,7 +15,7 @@ inside a daemon the wrapper must never kill. So ownership is split:
 | Concern | Owner | Mechanism |
 | --- | --- | --- |
 | The daemon (supervisor) | LM Studio | desktop app or `llmster`; wrapper observes only |
-| Model catalog | LM Studio | `/api/v1/models` when selected; configurable CLI fallback |
+| LM Studio catalog observation | LM Studio | `/api/v1/models` or configured CLI fallback, for wrapper control-plane use |
 | Engine packs (install/update/delete) | LM Studio | its own provisioning; wrapper never writes packs |
 | Engine *selection* | LM Studio | read from `lms runtime ls`; the wrapper refuses or reloads, never selects |
 | Which model is resident | **wrapper** | `lms load` / `lms unload` |
@@ -155,8 +155,9 @@ server and fails with a named reason instead of starting it. It is the right
 setting whenever the desktop app or a colleague's session may be using the same
 server, since what the wrapper did not start it will not stop either.
 
-`catalog_source` chooses the catalog source without changing who owns residency
-or engine selection:
+`catalog_source` chooses the LM Studio catalog source for the wrapper's
+control-plane snapshot (`/wrap/models` and admission checks), without changing
+who owns residency or engine selection:
 
 | Value | Catalog used by `/wrap/models` | If unavailable |
 | --- | --- | --- |
@@ -164,11 +165,25 @@ or engine selection:
 | `cli` | `lms ls --json` | catalog unavailable |
 | `auto` (default) | API when the REST server is already running; otherwise CLI | API failure falls back to CLI and is reported |
 
-Discovery never starts the REST server just to list models. With `auto`, a
+This is distinct from **consumer model discovery**. The intended wrapper
+`GET /v1/models` should query each backend's native catalog live, apply the
+configured namespace mapping to public model IDs, and return one consolidated
+JIT list of models reachable through the proxy. Backend model metadata should
+remain backend-sourced; this layer namespaces and aggregates, rather than
+maintaining a second persistent model registry. This consumer discovery adapter
+is not implemented yet: today `GET /v1/models` is still passed through to the
+selected backend. Inference requests remain transparent passthrough.
+
+The `/wrap/models` readout is operator-facing and separate from that consumer
+list. It may show catalog-only entries and admission diagnostics; it does not
+replace or filter a backend's native discovery response. `catalog_source` does
+not yet drive a consumer-facing consolidated response.
+
+Observation never starts the REST server just to populate `/wrap/models`. With
+`auto`, a
 stopped server therefore means CLI discovery; once it is up, the API list is
 authoritative. The readout includes `catalog_source` so callers can tell which
-source supplied it. `GET /v1/models` is a separate OpenAI-compatible view of
-loaded models and is not the catalog.
+source supplied it.
 
 `allow_foreign_resident` is per-backend on purpose: the refusal it overrides is
 about one card's memory, and the model already loaded may be someone else's
@@ -231,7 +246,7 @@ Three distinct sources, three rules:
 
 | Source | Rule |
 | --- | --- |
-| LM Studio JIT loading (any client request loads a model) | `jit = "require_off"`, asserted again inside the driver on every load. Verified consequence: with JIT off, `/v1/models` lists only resident models, so passthrough stops advertising unloaded models |
+| LM Studio JIT loading (any client request loads a model) | `jit = "require_off"`, asserted again inside the driver on every load. LM Studio's native `/v1/models` lists only resident models with JIT off; the planned wrapper discovery aggregator instead queries backend catalogs live so unloaded, proxyable models remain discoverable. Until that adapter lands, the wrapper still passes the native loaded-only list through |
 | Switching models while another is resident | one `identifier` per lmstudio backend, `lms unload <identifier>` before loading a different key. The switch does not yet drain in-flight requests first. `lms unload --all` is refused rather than used: it would evict models the GUI or another backend loaded |
 | Two backends sharing the GPU (LM Studio vs PolyStrata `:8080` vs Strata `:8081`) | phase 4's `group` admission. Until then a foreign resident model -- another wrapper backend's or the GUI's -- is refused, so the failure is a named 502 instead of an out-of-memory crash |
 
@@ -582,7 +597,9 @@ server is behaving oddly, and `resident`, which is what is warm right now.
    `/wrap/models`, `/wrap/runtime`, `check-config` validation (static always,
    live when LM Studio is available), request-time admission. The API catalog
    source is GET-only; discovery never starts LM Studio just to list models.
-   The CLI client refuses commands outside its read allowlist.
+   The CLI client refuses commands outside its read allowlist. Consumer
+   `GET /v1/models` aggregation across backend catalogs and namespaces is not
+   implemented yet; it currently passes through to the selected backend.
 2. **LmStudioDriver. Done.** `server_up`/`server_down` with ownership tracked,
    `load`/`unload` on the verified vectors, the JIT assertion inside the driver,
    exclusivity over its own identifiers (a foreign resident is refused, not
@@ -625,10 +642,5 @@ No killing of processes the wrapper did not spawn. No GUI automation. No TLS.
 
 - Does `resident = "auto"` need a per-backend pin (`resident = "<key>"`) warm at
   startup, or is cold-start-on-first-request always acceptable given load times?
-- Should the wrapper's OpenAI-compatible `/v1/models` expose only loaded models
-  (LM Studio's current answer) or synthesize the configured chat routes? This is
-  separate from the vendor catalog: `/api/v1/models` lists the full store and is
-  now the configurable `/wrap/models` catalog source; it includes embeddings and
-  projector artifacts that must not be advertised as chat models.
 - `group` admission today is VRAM-count based; should it later consume
   `lms runtime survey --json` for device-level truth on multi-GPU boxes?

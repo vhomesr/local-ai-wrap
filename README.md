@@ -47,6 +47,13 @@ POST /wrap/services/<name>/start|stop|restart
 (`catalog_source = "api" | "cli" | "auto"`), so a model that is downloaded but
 not configured for a backend, or refused by its current policy, is visible
 instead of silently unreachable.
+This is an operator/management readout, separate from consumer model discovery.
+The intended consumer `GET /v1/models` is a live aggregation: query backend
+catalogs, apply the configured namespaces, and return the consolidated list of
+models addressable through this proxy. That discovery adapter is not implemented
+yet; this build still forwards `/v1/models` unchanged. Inference requests remain
+transparent passthrough. `catalog_source` selects the LM Studio source for the
+wrapper's control-plane observation, not the consumer discovery response.
 `/wrap/runtime` reports what LM Studio says about itself -- supervisor mode and
 version, the selected engine pack versus the policy, the REST server's port,
 whether this process started it, which model is resident and for how long, and
