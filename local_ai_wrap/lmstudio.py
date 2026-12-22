@@ -41,6 +41,16 @@ PACK_PREFIX = "llama.cpp-"
 # it, and reaps the directory later. `lms runtime ls` hides such packs; see
 # LmsClient.installed_engines.
 DELETION_MARKER = "MARKED_FOR_DELETION"
+# `type` is LM Studio's own word for what a store entry is. Measured on 0.4.32+3:
+# "llm" for every chat model and "embedding" for nomic-embed-text. Anything else
+# (a future "whisper", say) is refused rather than guessed at, because loading it
+# costs minutes to arrive at an engine error -- but a *missing* `type` is not
+# refused, since the index does not promise the key.
+CHAT_TYPES = {"llm"}
+# A multimodal projector is indexed as `type: "llm"` (measured:
+# gemma-4-e2b-it-mmproj.gguf, 476M, architecture "clip", 986 MB). Only the file
+# name admits what it is, so the name is the rule.
+MMPROJ_HINT = "mmproj"
 GGUF_ARCH_KEY = "general.architecture"
 
 # Only these `lms` invocations may be spawned. Deliberately a whitelist of
@@ -1017,6 +1027,7 @@ def models_view(cfg: Config, obs: Observation | None) -> dict:
             meta = store.get(m)
             if meta:
                 entry.update(architecture=meta.get("architecture"),
+                             type=meta.get("type"),
                              max_context_length=meta.get("maxContextLength"),
                              size_bytes=meta.get("sizeBytes"),
                              quantization=(meta.get("quantization") or {}).get("name"),
@@ -1026,16 +1037,27 @@ def models_view(cfg: Config, obs: Observation | None) -> dict:
             else:
                 entry["known_to_lmstudio"] = False
             models.append(entry)
-    unrouted = []
-    if obs and obs.store:
+    unrouted: list[dict] = []
+    if obs and obs.store and cfg.lmstudio is not None:
+        # Every row says *why* it is here. "11 unrouted" on its own cannot tell a
+        # model nobody declared from one this build can never serve, and those are
+        # a config gap versus a fact about the engine packs -- different answers,
+        # same list. Same `refusal` the proxy asks, so the readout cannot promise
+        # what a request would refuse.
+        cache: dict = {}
         for key, meta in store.items():
             if key in routed:
                 continue
+            ref = refusal(cfg.lmstudio, key, obs, cache)
             unrouted.append({"model": key, "architecture": meta.get("architecture"),
+                             "type": meta.get("type"),
                              "size_bytes": meta.get("sizeBytes"),
                              "max_context_length": meta.get("maxContextLength"),
                              "vision": meta.get("vision"),
-                             "quantization": (meta.get("quantization") or {}).get("name")})
+                             "quantization": (meta.get("quantization") or {}).get("name"),
+                             "routeable": ref is None,
+                             "reason": (ref or {}).get("kind"),
+                             "why": (ref or {}).get("why")})
     out: dict[str, Any] = {"models": models, "unrouted": unrouted}
     if cfg.lmstudio is None:
         out["lmstudio"] = {"configured": False}
@@ -1478,12 +1500,6 @@ def _validate_store(cfg: Config, rt: LmsRuntime, obs: Observation,
                 continue
             arch = str(meta.get("architecture") or "")
             known_archs[m] = arch
-            max_ctx = meta.get("maxContextLength")
-            if isinstance(max_ctx, int) and max_ctx and rt.load.context_length > max_ctx:
-                errors.append(
-                    f"runtime.lmstudio.load.context_length = "
-                    f"{rt.load.context_length} exceeds {m!r}'s maxContextLength "
-                    f"{max_ctx}")
             on_disk = find_model_file(str(meta.get("path") or ""),
                                       rt.model_search_paths())
             if on_disk is not None:
@@ -1491,11 +1507,41 @@ def _validate_store(cfg: Config, rt: LmsRuntime, obs: Observation,
                 if disk_arch and arch and disk_arch != arch:
                     warnings.append(f"{m}: LM Studio's index says architecture "
                                     f"{arch!r} but {on_disk.name} says {disk_arch!r}")
-    for m, arch in sorted(known_archs.items()):
-        reason = _arch_refusal_reason(rt, obs, arch, cache)
-        if reason:
-            errors.append(f"backend routing: model {m!r} {reason}")
+    # Everything that would make a request fail -- unknown kind (an embedding
+    # model, a projector sidecar), a context the model cannot hold, an
+    # architecture no pack implements -- comes from `refusal`, the same function
+    # the proxy asks. check-config and the request path cannot then disagree.
+    for m in sorted(known_archs):
+        ref = refusal(rt, m, obs, cache)
+        if ref:
+            errors.append(f"backend routing: model {m!r} {ref['why']}")
     _warn_if_selected_engine_lacks_archs(rt, obs, known_archs, warnings, cache)
+
+
+def _kind_refusal_reason(meta: dict) -> str | None:
+    """Why this store entry cannot answer /v1/chat/completions, whatever its architecture.
+
+    Two measured cases, both invisible to an architecture check. `type` is the
+    vendor's own word for the artifact (nomic-embed-text says "embedding"): an
+    embedding model has no conversation to have, and `lms load` would happily
+    spend minutes finding that out. The other is worse because the vendor says
+    the wrong thing -- LM Studio indexes a vision projector as `type: "llm"`, so
+    a `clip` sidecar with 476M parameters looks exactly like a small model.
+    Loading that does not fail; it generates garbage, which is the one outcome
+    admission exists to prevent.
+    """
+    kind = meta.get("type")
+    if kind is not None and kind not in CHAT_TYPES:
+        return (f"is a {kind!r} artifact, not a chat model; this wrapper serves "
+                "/v1/chat/completions, and an engine load will not change what "
+                "the weights are")
+    name = str(meta.get("path") or meta.get("modelKey") or "").lower()
+    if MMPROJ_HINT in name:
+        return (f"is a multimodal projector sidecar ({MMPROJ_HINT} in the file "
+                "name), which LM Studio indexes as an llm but is not a model -- "
+                "it is the vision encoder that accompanies one. Route the model "
+                "it sits next to instead")
+    return None
 
 
 def _arch_refusal_reason(rt: LmsRuntime, obs: Observation, arch: str,
@@ -1528,33 +1574,52 @@ def _arch_refusal_reason(rt: LmsRuntime, obs: Observation, arch: str,
     return None
 
 
-def route_refusal(rt: LmsRuntime, backend: Backend, model: str,
-                  obs: Observation, cache: dict | None = None) -> str | None:
-    """Why this model cannot be served by LM Studio right now, or None.
+def refusal(rt: LmsRuntime, model: str, obs: Observation,
+            cache: dict | None = None) -> dict | None:
+    """Why no lmstudio backend here can serve this model, or None.
 
-    The request-time twin of the check-config store rules, kept deliberately
-    narrow: an unknown model or an architecture no engine implements is a
-    refusal with a reason, because the alternative is asking LM Studio to load
-    something that will fail after the client has paid for a connection.
+    One source of truth for three callers -- the request path, check-config, and
+    the `unrouted` list in /wrap/models -- because a readout that reasons
+    separately from the admission check is how a model ends up described as
+    servable and then refused. `why` is operator-facing text; `kind` is the
+    machine-readable half, so "11 unrouted" can be answered with *why* rather
+    than a count. The cache makes the binary pack scan once for a whole store.
     """
     meta = obs.store_by_key().get(model)
     if meta is None:
-        return (f"model {model!r} is not in LM Studio's model store; LM Studio can "
-                "only serve what it has downloaded")
+        return {"kind": "not_in_store",
+                "why": (f"model {model!r} is not in LM Studio's model store; LM "
+                        "Studio can only serve what it has downloaded")}
+    kind = _kind_refusal_reason(meta)
+    if kind:
+        return {"kind": "not_a_chat_model", "why": kind}
     max_ctx = meta.get("maxContextLength")
     if isinstance(max_ctx, int) and max_ctx and rt.load.context_length > max_ctx:
         # The same rule check-config refuses at startup: a model downloaded after
         # the wrapper started must not quietly be loaded at a context the check
         # would have rejected.
-        return (f"runtime.lmstudio.load.context_length = {rt.load.context_length} "
-                f"exceeds {model!r}'s maxContextLength {max_ctx}; lower it or "
-                "route the model to a backend that can honour it")
+        return {"kind": "context",
+                "why": (f"runtime.lmstudio.load.context_length = "
+                        f"{rt.load.context_length} exceeds {model!r}'s "
+                        f"maxContextLength {max_ctx}; lower it or route the model "
+                        "to a backend that can honour it")}
     reason = _arch_refusal_reason(rt, obs, str(meta.get("architecture") or ""),
                                   cache if cache is not None else {})
     if reason is None:
         return None
-    return (f"backend {backend.name!r} cannot serve {model!r}: it "
-            f"{reason} (docs/LMSTUDIO.md, Discovery and validation)")
+    return {"kind": "architecture", "why": reason}
+
+
+def route_refusal(rt: LmsRuntime, backend: Backend, model: str,
+                  obs: Observation, cache: dict | None = None) -> str | None:
+    """The request-time sentence for `refusal`, phrased as a backend's refusal."""
+    ref = refusal(rt, model, obs, cache)
+    if ref is None:
+        return None
+    if ref["kind"] in ("not_a_chat_model", "architecture"):
+        return (f"backend {backend.name!r} cannot serve {model!r}: it "
+                f"{ref['why']} (docs/LMSTUDIO.md, Discovery and validation)")
+    return ref["why"]
 
 
 def _warn_if_selected_engine_lacks_archs(rt: LmsRuntime, obs: Observation,

@@ -310,13 +310,23 @@ selectedVariant`. `check-config` refuses, naming each problem:
   three closest names suggested;
 - `context_length > maxContextLength` (measured: `qwen4-35b-a3b` reports 4096,
   so a wrapper-wide 8192 is refused rather than silently clipped);
+- an artifact that is not a chat model. `type` is the index's own word for what an
+  entry is (measured vocabulary: `llm`, `embedding`), and anything else is refused
+  -- an embedding model has no conversation to have, and `lms load` would spend
+  minutes discovering that. The worse case is the one the vendor mislabels:
+  `gemma-4-e2b-it-mmproj.gguf` is indexed as `type: "llm"` with architecture
+  `clip` and 476M parameters, and is not a model but the vision projector that
+  accompanies one (see The model store, measured). Both checks run before the
+  architecture scan, because an architecture check cannot see them: `clip` is a
+  legitimate architecture, and the projector would load.
 - an `architecture` that cannot run here. Detection is automatic, enforcement
   is declared. The wrapper reads the architecture name out of the installed
   engine packs' own `llama*`/`ggml*` binaries (name plus its NUL terminator, so
   `qwen3` is not satisfied by `qwen35moe`) and answers in two tiers: no
   installed pack mentions it -> error; the selected pack lacks it but another
   installed pack has it -> warning, because an engine change may be what the
-  operator wants. Measured on this box, over all 25 installed packs:
+  operator wants. Measured on this box, over the 23 selectable packs (two more
+  directories are tombstones; see Engine policy):
   `strata-ple` in none (so `qwen4-35b-a3b` is PolyStrata's, permanently), while
   `qwen4exp`, `dflash` and `muse-glimmer` appear in the ten packs at 2.65.0 and
   newer and not in 1.65.0 or 2.14.0 -- which is why no list of "unfriendly"
@@ -340,6 +350,15 @@ is the honest answer.
 resident?, state, arch, ctx, size, ttl, lastUsedTime, engine. `GET
 /wrap/runtime` reports supervisor mode (`isDaemon`), version, selected engine
 pack, and policy drift. Auth is the existing `admin_auth` switch; no new secret.
+
+Every row of `unrouted` -- store entries no backend declares -- carries
+`routeable`, `reason` and `why`, from the same `refusal()` the proxy consults on a
+request. That sharing is the point: "11 unrouted" is not information, because it
+does not separate the four models nobody declared (an operator gap, fixable in the
+TOML) from the five no installed pack can run and the two that are not chat models
+at all (facts about the box, where adding them to `models` would be the mistake).
+Three callers, one function, so the readout can never promise what a request would
+refuse.
 
 ## The model store, measured
 
@@ -368,14 +387,24 @@ entries, newest first `voxtral-mini-4b-realtime-2602` (2.6 GiB, today),
 (strata-ple GGUF + compact, PolyStrata's derived artifacts beside them), then
 the 2025 models.
 
-Two index shapes that are not models and must not be routable, both learned
+Two index shapes that are not chat models and must not be routable, both learned
 from real rows rather than imagined:
 
-- a **vision projector indexed as a model**: in the `gemma-4-e2b` repo,
-  `gemma-4-e2b-it-mmproj.gguf` is its own `modelKey` with architecture `clip`.
-  Loading it as a model is a guaranteed failure, so a modelKey whose identifier
-  ends in `.gguf` (rather than naming a directory) is a projector or a
-  fragment, not a model.
+- a **vision projector indexed as a model**. In the `gemma-4-e2b` repo two rows
+  sit side by side: `gemma-4-e2b_q4_0-gguf/gemma-4-e2b_q4_0-it.gguf` (3.3 GB,
+  architecture `gemma4`) is the model, and
+  `gemma-4-e2b-it-qat-q4_0-gguf/gemma-4-e2b-it-mmproj.gguf` (987 MB, architecture
+  `clip`, `type: "llm"`, `paramsString: 476M`) is the vision projector that goes
+  with it. Both end in `.gguf`; both are indexed as loadable LLMs. So the file
+  extension identifies nothing -- an earlier draft of this line claimed a
+  `modelKey` ending in `.gguf` was a fragment, and the real model sitting next to
+  the projector disproves it. The measured discriminator is `mmproj` in the file
+  name; loading the projector would not fail, it would generate garbage, which is
+  the case an architecture check cannot see and admission must.
+- a **non-chat artifact**, where the vendor does say:
+  `text-embedding-nomic-embed-text-v1.5` is `type: "embedding"`, 84 MB,
+  `maxContextLength 2048`. `type` is believed when present (its measured
+  vocabulary so far is `llm` and `embedding`) and never inferred from the name.
 - a **hub alias**: `qwen/qwen3.6-35b-a3b` has `path = "qwen/qwen3.6-35b-a3b"`,
   which resolves under `~\.lmstudio\hub\models\...` where there are no bytes;
   the real 20.6 GiB lives in `lmstudio-community\Qwen3.6-35B-A3B-GGUF`. A

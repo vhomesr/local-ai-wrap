@@ -41,6 +41,7 @@ from local_ai_wrap.lmstudio import (
     gguf_architecture,
     models_view,
     observe,
+    route_refusal,
     runtime_view,
     validate,
 )
@@ -58,7 +59,7 @@ FOREIGN_MODEL = "qwen4-35b-a3b"
 # --- verified payloads ------------------------------------------------------
 
 def ls_record(model_key=MODEL, arch="qwen3", max_ctx=262144,
-              size=2497280448, rel_path=None, quant="Q4_K_M"):
+              size=2497280448, rel_path=None, quant="Q4_K_M", vision=False):
     """One entry of `lms ls --json`, as observed on the box."""
     path = rel_path or f"lmstudio-community/{model_key}-GGUF/{model_key}.gguf"
     return {
@@ -66,7 +67,7 @@ def ls_record(model_key=MODEL, arch="qwen3", max_ctx=262144,
         "displayName": model_key, "publisher": "lmstudio-community",
         "path": path, "sizeBytes": size, "indexedModelIdentifier": path,
         "deviceIdentifier": None, "paramsString": "4B", "architecture": arch,
-        "quantization": {"name": quant, "bits": 4}, "vision": False,
+        "quantization": {"name": quant, "bits": 4}, "vision": vision,
         "trainedForToolUse": True, "maxContextLength": max_ctx,
     }
 
@@ -918,6 +919,93 @@ def test_models_view_surfaces_store_discovery(tmp_path):
     unrouted = models_view(cfg, obs)["unrouted"]
     assert [u["model"] for u in unrouted] == ["qwen3-vl-8b-instruct"]
     assert unrouted[0]["architecture"] == "qwen3vl"
+
+
+# Verbatim from `lms ls --json` on this box. Two artifacts that are not chat
+# models, and an architecture check lets both through: the projector says
+# `type: "llm"` with a `clip` architecture (and llama.cpp does mention `clip`),
+# and the embedder is a perfectly loadable 84 MB GGUF.
+EMBEDDING_RECORD = {
+    "type": "embedding", "modelKey": "text-embedding-nomic-embed-text-v1.5",
+    "format": "gguf", "displayName": "Nomic Embed Text v1.5",
+    "publisher": "nomic-ai",
+    "path": "nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.Q4_K_M.gguf",
+    "sizeBytes": 84106624, "architecture": "nomic-bert",
+    "quantization": {"name": "Q4_K_M", "bits": 4}, "maxContextLength": 2048,
+}
+MMPROJ_RECORD = {
+    "type": "llm", "modelKey": "google/gemma-4-e2b-it-qat-q4_0-gguf/gemma-4-e2b-it-mmproj.gguf",
+    "format": "gguf", "displayName": "Gemma 4 E2B Instruct Mmproj", "publisher": "google",
+    "path": "google/gemma-4-E2B-it-qat-q4_0-gguf/gemma-4-E2B-it-mmproj.gguf",
+    "sizeBytes": 986833664, "paramsString": "476M", "architecture": "clip",
+    "quantization": {"name": "Q4_0", "bits": 4}, "vision": False,
+    "trainedForToolUse": False, "maxContextLength": 4096,
+}
+ROUTABLE_RECORD = ls_record("gemma-4-e4b-it-qat", arch="gemma4", vision=True)
+
+
+def test_an_embedding_model_is_not_a_chat_model(tmp_path):
+    cfg = lm_config(tmp_path)
+    obs = observe(cfg.lmstudio, FakeClient(store=[EMBEDDING_RECORD]))
+    why = route_refusal(cfg.lmstudio, cfg.backends[0],
+                        "text-embedding-nomic-embed-text-v1.5", obs)
+    assert "not a chat model" in why and "embedding" in why
+    # ...and the readout says the same thing, in a field rather than prose.
+    row = next(u for u in models_view(cfg, obs)["unrouted"]
+               if u["reason"] == "not_a_chat_model")
+    assert row["model"] == "text-embedding-nomic-embed-text-v1.5"
+    assert row["routeable"] is False and row["type"] == "embedding"
+
+
+def test_a_projector_sidecar_is_not_a_model(tmp_path):
+    """The vendor calls this an llm. It is the vision encoder that accompanies one.
+
+    Loading it is not an error -- a 476M CLIP weights file would load and produce
+    garbage, which is the outcome admission exists to prevent. Only the file name
+    admits what it is, so the name is the rule.
+    """
+    cfg = lm_config(tmp_path)
+    obs = observe(cfg.lmstudio, FakeClient(store=[MMPROJ_RECORD]))
+    why = route_refusal(cfg.lmstudio, cfg.backends[0], MMPROJ_RECORD["modelKey"], obs)
+    assert "multimodal projector sidecar" in why and "clip" not in why
+    row = next(u for u in models_view(cfg, obs)["unrouted"]
+               if u["model"] == MMPROJ_RECORD["modelKey"])
+    assert row["routeable"] is False and row["reason"] == "not_a_chat_model"
+
+
+def test_check_config_refuses_a_declared_sidecar(tmp_path):
+    """Declaring it in `models` is a config error, not a surprise at request time."""
+    cfg = lm_config(tmp_path, models=(MMPROJ_RECORD["modelKey"],
+                                      "text-embedding-nomic-embed-text-v1.5"))
+    obs = observe(cfg.lmstudio,
+                  FakeClient(store=[MMPROJ_RECORD, EMBEDDING_RECORD]))
+    errors, _ = validate(cfg, obs)
+    assert any("multimodal projector sidecar" in e for e in errors), errors
+    # The same run still reports the embedder: one bad entry does not stop the audit.
+    assert any("not a chat model" in e for e in errors), errors
+
+
+def test_unrouted_rows_say_why_they_are_unrouted(tmp_path):
+    """A count of unrouted models is worthless without the reason.
+
+    "Not declared" (an operator gap) and "no engine here can run it" (a fact about
+    the packs) have to be distinguishable, or every new model in the store looks
+    like a mistake in the config.
+    """
+    home = make_home(tmp_path, arch_tokens=("qwen3", "llama", "clip", "gemma4"))
+    cfg = lm_config(tmp_path, home=home, with_service=False,
+                    runtime_extra='excluded_archs = ["strata-ple"]\n')
+    store = [ls_record(), ROUTABLE_RECORD, MMPROJ_RECORD, EMBEDDING_RECORD,
+             ls_record(FOREIGN_MODEL, arch="strata-ple")]
+    rows = {u["model"]: u for u in
+            models_view(cfg, observe(cfg.lmstudio, FakeClient(store=store)))["unrouted"]}
+    assert rows["gemma-4-e4b-it-qat"] == {
+        **rows["gemma-4-e4b-it-qat"], "routeable": True, "reason": None,
+        "why": None}                                 # nobody declared it: that is all
+    assert rows[MMPROJ_RECORD["modelKey"]]["reason"] == "not_a_chat_model"
+    assert rows["text-embedding-nomic-embed-text-v1.5"]["reason"] == "not_a_chat_model"
+    assert rows[FOREIGN_MODEL]["reason"] == "architecture"      # excluded_archs
+    assert "strata-ple" in rows[FOREIGN_MODEL]["why"]
 
 
 def test_models_view_when_lmstudio_is_absent(tmp_path):
@@ -1861,6 +1949,31 @@ def test_every_command_this_module_names_exists_in_the_installed_cli():
         text = (proc.stdout + proc.stderr).lstrip()
         assert text.startswith(f"Usage: lms {' '.join(sub)}"), (
             f"`lms {' '.join(sub)}` does not exist, but our messages name it")
+
+
+@pytest.mark.skipif(not Path(lmstudio.LmsRuntime().bin).exists(),
+                    reason="LM Studio is not installed on this machine")
+def test_the_live_store_explains_every_model_it_cannot_serve():
+    """Against the real index: no unrouted model may be left unexplained.
+
+    This is the only test that sees what LM Studio's index actually claims, and
+    the claims are the point -- the gemma projector arrives as `type: "llm"` with
+    a `clip` architecture, so nothing but the name says it is not a model.
+    """
+    rt = lmstudio.LmsRuntime()
+    obs = lmstudio.observe(rt, lmstudio.LmsClient(rt))
+    assert obs.store, "the store came back empty; nothing was actually checked"
+    cache: dict = {}
+    for key, meta in obs.store_by_key().items():
+        assert "type" in meta, f"{key}: the index stopped saying what it is"
+        ref = lmstudio.refusal(rt, key, obs, cache)
+        if ref is None:
+            continue
+        assert ref["kind"] in {"not_in_store", "not_a_chat_model", "context",
+                               "architecture"}, ref
+        assert ref["why"] and ref["why"] != str(ref["kind"])
+        if "mmproj" in str(meta.get("path", "")).lower():
+            assert ref["kind"] == "not_a_chat_model", (key, ref)
 
 
 @pytest.mark.skipif(not Path(lmstudio.LmsRuntime().bin).exists(),
