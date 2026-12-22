@@ -1,0 +1,482 @@
+"""Core: config, backend lifecycle, proxy, metrics, management API.
+
+Stdlib only. See docs/DESIGN.md for the decisions this implements.
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import subprocess
+import threading
+import time
+import tomllib
+import urllib.parse
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate",
+              "proxy-authorization", "te", "trailer", "transfer-encoding",
+              "upgrade", "host", "content-length"}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass
+class Backend:
+    name: str
+    base_url: str
+    service_name: str | None = None
+    command: list[str] | None = None
+    health_path: str = "/health"
+    idle_timeout_s: float = 900.0
+    start_timeout_s: float = 180.0
+    models: list[str] = field(default_factory=list)
+    default: bool = False
+
+    # runtime state
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    in_flight: int = 0
+    last_activity: float = 0.0
+    started_by_us: bool = False
+    process: subprocess.Popen | None = field(default=None, repr=False)
+    last_error: str | None = None
+    requests: int = 0
+
+    @property
+    def parsed(self):
+        return urllib.parse.urlparse(self.base_url)
+
+
+@dataclass
+class Config:
+    listen_host: str = "0.0.0.0"
+    listen_port: int = 8090
+    log_path: str = "local-ai-wrap.jsonl"
+    admin_token: str | None = None
+    backends: list[Backend] = field(default_factory=list)
+
+    def backend_for_model(self, model: str | None) -> Backend:
+        if model:
+            for b in self.backends:
+                if model in b.models:
+                    return b
+        for b in self.backends:
+            if b.default:
+                return b
+        return self.backends[0]
+
+    def backend_named(self, name: str) -> Backend | None:
+        return next((b for b in self.backends if b.name == name), None)
+
+
+_BACKEND_KEYS = {"name", "base_url", "service_name", "command", "health_path",
+                 "idle_timeout_s", "start_timeout_s", "models", "default"}
+_TOP_KEYS = {"listen_host", "listen_port", "log_path", "admin_token", "backends"}
+
+
+def load_config(path: str | Path) -> Config:
+    raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    unknown = set(raw) - _TOP_KEYS
+    if unknown:
+        raise ConfigError(f"unknown top-level keys: {sorted(unknown)}")
+    cfg = Config(
+        listen_host=raw.get("listen_host", "0.0.0.0"),
+        listen_port=int(raw.get("listen_port", 8090)),
+        log_path=raw.get("log_path", "local-ai-wrap.jsonl"),
+        admin_token=raw.get("admin_token"),
+    )
+    entries = raw.get("backends") or []
+    if not entries:
+        raise ConfigError("config must define at least one [[backends]] entry")
+    seen = set()
+    for e in entries:
+        unknown = set(e) - _BACKEND_KEYS
+        if unknown:
+            raise ConfigError(f"backend {e.get('name')!r}: unknown keys {sorted(unknown)}")
+        if not e.get("name") or not e.get("base_url"):
+            raise ConfigError("each backend needs name and base_url")
+        if e["name"] in seen:
+            raise ConfigError(f"duplicate backend name {e['name']!r}")
+        seen.add(e["name"])
+        if bool(e.get("service_name")) == bool(e.get("command")):
+            raise ConfigError(
+                f"backend {e['name']!r}: exactly one of service_name/command required")
+        cfg.backends.append(Backend(
+            name=e["name"], base_url=e["base_url"].rstrip("/"),
+            service_name=e.get("service_name"), command=e.get("command"),
+            health_path=e.get("health_path", "/health"),
+            idle_timeout_s=float(e.get("idle_timeout_s", 900)),
+            start_timeout_s=float(e.get("start_timeout_s", 180)),
+            models=list(e.get("models", [])), default=bool(e.get("default", False)),
+        ))
+    if len(cfg.backends) > 1 and not any(b.default for b in cfg.backends):
+        raise ConfigError("multiple backends: mark one default = true")
+    if sum(b.default for b in cfg.backends) > 1:
+        raise ConfigError("only one backend may be default")
+    return cfg
+
+
+# --- memory pressure -------------------------------------------------------
+
+def memory_pressure() -> dict:
+    out = {"ram_available_mb": None, "ram_total_mb": None,
+           "commit_used_mb": None, "vram_used_mb": None, "vram_total_mb": None}
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            ms = MS(); ms.dwLength = ctypes.sizeof(MS)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+            out["ram_total_mb"] = ms.ullTotalPhys // 1048576
+            out["ram_available_mb"] = ms.ullAvailPhys // 1048576
+            out["commit_used_mb"] = (ms.ullTotalPageFile - ms.ullAvailPageFile) // 1048576
+        except Exception:
+            pass
+    else:
+        try:
+            info = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                k, _, v = line.partition(":")
+                info[k.strip()] = int(v.split()[0]) // 1024
+            out["ram_total_mb"] = info.get("MemTotal")
+            out["ram_available_mb"] = info.get("MemAvailable")
+        except Exception:
+            pass
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            used, total = r.stdout.strip().splitlines()[0].split(",")
+            out["vram_used_mb"], out["vram_total_mb"] = int(used), int(total)
+    except Exception:
+        pass
+    return out
+
+
+# --- backend lifecycle -----------------------------------------------------
+
+def _sc(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["sc.exe", *args], capture_output=True, text=True, timeout=60)
+
+
+def service_state(name: str) -> str:
+    if os.name != "nt":
+        return "unknown"
+    r = _sc("query", name)
+    for state in ("RUNNING", "STOPPED", "START_PENDING", "STOP_PENDING", "PAUSED"):
+        if state in r.stdout:
+            return state.lower()
+    return "unknown"
+
+
+def backend_healthy(b: Backend, timeout: float = 2.0) -> bool:
+    p = b.parsed
+    try:
+        conn = http.client.HTTPConnection(p.hostname, p.port or 80, timeout=timeout)
+        conn.request("GET", b.health_path)
+        resp = conn.getresponse(); resp.read(); conn.close()
+        return resp.status < 500
+    except OSError:
+        return False
+
+
+def ensure_started(b: Backend) -> None:
+    """Start backend if needed and wait for health. Raises RuntimeError."""
+    with b.lock:
+        if backend_healthy(b):
+            b.last_activity = time.time()
+            return
+        if b.service_name:
+            state = service_state(b.service_name)
+            if state != "running":
+                r = _sc("start", b.service_name)
+                if r.returncode not in (0, 1056):  # 1056 = already running
+                    raise RuntimeError(
+                        f"sc start {b.service_name} failed rc={r.returncode}: "
+                        f"{(r.stdout + r.stderr).strip()[:300]}")
+                b.started_by_us = True
+        else:
+            if b.process is None or b.process.poll() is not None:
+                b.process = subprocess.Popen(b.command)
+                b.started_by_us = True
+        deadline = time.time() + b.start_timeout_s
+        while time.time() < deadline:
+            if backend_healthy(b):
+                b.last_activity = time.time(); b.last_error = None
+                return
+            time.sleep(0.5)
+        b.last_error = f"health {b.health_path} not ok within {b.start_timeout_s}s"
+        raise RuntimeError(f"backend {b.name}: {b.last_error}")
+
+
+def stop_backend(b: Backend) -> None:
+    with b.lock:
+        if b.service_name:
+            _sc("stop", b.service_name)
+        elif b.process and b.process.poll() is None:
+            b.process.terminate()
+            try:
+                b.process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                b.process.kill()
+            b.process = None
+        b.started_by_us = False
+
+
+def backend_state(b: Backend) -> dict:
+    return {
+        "name": b.name, "base_url": b.base_url,
+        "service_name": b.service_name,
+        "service_state": service_state(b.service_name) if b.service_name else
+            ("running" if b.process and b.process.poll() is None else "stopped"),
+        "healthy": backend_healthy(b, timeout=1.0),
+        "in_flight": b.in_flight, "requests": b.requests,
+        "idle_timeout_s": b.idle_timeout_s,
+        "idle_for_s": round(time.time() - b.last_activity, 1) if b.last_activity else None,
+        "last_error": b.last_error, "models": b.models, "default": b.default,
+    }
+
+
+# --- metrics ---------------------------------------------------------------
+
+class MetricsLog:
+    def __init__(self, path: str):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+
+    def write(self, record: dict) -> None:
+        line = json.dumps(record, separators=(",", ":")) + "\n"
+        with self.lock:
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(line)
+
+
+def extract_metrics(payload: bytes) -> dict:
+    """Pull usage/timings from a JSON body or the tail of an SSE stream."""
+    out = {"prompt_tokens": None, "completion_tokens": None,
+           "pp_tok_s": None, "tg_tok_s": None, "draft_acceptance": None}
+    objs = []
+    text = payload.decode("utf-8", "replace")
+    try:
+        objs.append(json.loads(text))
+    except ValueError:
+        for line in text.splitlines():
+            if line.startswith("data:") and "[DONE]" not in line:
+                try:
+                    objs.append(json.loads(line[5:].strip()))
+                except ValueError:
+                    pass
+    for o in objs:
+        if not isinstance(o, dict):
+            continue
+        usage = o.get("usage") or {}
+        if usage.get("prompt_tokens") is not None:
+            out["prompt_tokens"] = usage["prompt_tokens"]
+        if usage.get("completion_tokens") is not None:
+            out["completion_tokens"] = usage["completion_tokens"]
+        t = o.get("timings") or {}
+        if t.get("prompt_per_second") is not None:
+            out["pp_tok_s"] = round(t["prompt_per_second"], 2)
+        if t.get("predicted_per_second") is not None:
+            out["tg_tok_s"] = round(t["predicted_per_second"], 2)
+        drafted, accepted = t.get("draft_n"), t.get("draft_n_accepted")
+        if drafted:
+            out["draft_acceptance"] = round(accepted / drafted, 4)
+    return out
+
+
+# --- HTTP server -----------------------------------------------------------
+
+class Wrap:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.log = MetricsLog(cfg.log_path)
+        self.started_at = time.time()
+        self._reaper_stop = threading.Event()
+
+    def reaper(self):
+        while not self._reaper_stop.wait(10):
+            now = time.time()
+            for b in self.cfg.backends:
+                if (b.idle_timeout_s > 0 and b.in_flight == 0
+                        and b.last_activity
+                        and now - b.last_activity > b.idle_timeout_s
+                        and backend_healthy(b, timeout=1.0)):
+                    stop_backend(b)
+                    self.log.write({"ts": now, "event": "idle_stop",
+                                    "backend": b.name})
+
+    def serve(self):
+        threading.Thread(target=self.reaper, daemon=True).start()
+        server = ThreadingHTTPServer(
+            (self.cfg.listen_host, self.cfg.listen_port), make_handler(self))
+        print(f"local-ai-wrap listening on {self.cfg.listen_host}:{self.cfg.listen_port} "
+              f"backends={[b.name for b in self.cfg.backends]}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            self._reaper_stop.set()
+
+
+def make_handler(wrap: Wrap):
+    cfg = wrap.cfg
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):  # quiet; JSONL is the log
+            pass
+
+        # -- helpers
+        def _send_json(self, status, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_body(self) -> bytes:
+            n = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(n) if n else b""
+
+        def _admin_ok(self) -> bool:
+            if not cfg.admin_token:
+                return True
+            return self.headers.get("Authorization") == f"Bearer {cfg.admin_token}"
+
+        # -- routing
+        def _dispatch(self, method):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if path.startswith("/wrap/"):
+                return self._management(method, path)
+            backend, upstream_path = None, path
+            if path.startswith("/b/"):
+                _, _, rest = path.partition("/b/")
+                name, _, tail = rest.partition("/")
+                backend = cfg.backend_named(name)
+                if backend is None:
+                    return self._send_json(404, {"error": f"unknown backend {name!r}"})
+                upstream_path = "/" + tail
+            body = self._read_body()
+            if backend is None:
+                model = None
+                try:
+                    model = json.loads(body).get("model") if body else None
+                except ValueError:
+                    pass
+                backend = cfg.backend_for_model(model)
+            else:
+                model = None
+                try:
+                    model = json.loads(body).get("model") if body else None
+                except ValueError:
+                    pass
+            self._proxy(method, backend, upstream_path, parsed.query, body, model)
+
+        def _management(self, method, path):
+            if not self._admin_ok():
+                return self._send_json(401, {"error": "admin token required"})
+            if method == "GET" and path == "/wrap/state":
+                return self._send_json(200, {
+                    "uptime_s": round(time.time() - wrap.started_at, 1),
+                    "backends": [backend_state(b) for b in cfg.backends],
+                    "memory": memory_pressure()})
+            if method == "GET" and path == "/wrap/health":
+                return self._send_json(200, {"status": "ok"})
+            parts = path.strip("/").split("/")
+            if (method == "POST" and len(parts) == 4 and parts[:2] == ["wrap", "services"]
+                    and parts[3] in ("start", "stop", "restart")):
+                b = cfg.backend_named(parts[2])
+                if b is None:
+                    return self._send_json(404, {"error": f"unknown backend {parts[2]!r}"})
+                try:
+                    if parts[3] in ("stop", "restart"):
+                        stop_backend(b)
+                    if parts[3] in ("start", "restart"):
+                        ensure_started(b)
+                except RuntimeError as e:
+                    return self._send_json(502, {"error": str(e)})
+                return self._send_json(200, backend_state(b))
+            return self._send_json(404, {"error": "unknown management route"})
+
+        def _proxy(self, method, b: Backend, path, query, body, model):
+            started = time.time()
+            record = {"ts": started, "backend": b.name, "model": model,
+                      "method": method, "path": path, "status": None,
+                      "latency_s": None, "ttft_s": None, "error": None}
+            try:
+                ensure_started(b)
+            except RuntimeError as e:
+                record.update(status=502, error=str(e),
+                              latency_s=round(time.time() - started, 3),
+                              memory=memory_pressure())
+                wrap.log.write(record)
+                return self._send_json(502, {"error": str(e), "backend": b.name})
+            b.in_flight += 1; b.requests += 1; b.last_activity = time.time()
+            tail = bytearray()
+            try:
+                p = b.parsed
+                conn = http.client.HTTPConnection(p.hostname, p.port or 80, timeout=3600)
+                target = path + (f"?{query}" if query else "")
+                headers = {k: v for k, v in self.headers.items()
+                           if k.lower() not in HOP_BY_HOP}
+                if body:
+                    headers["Content-Length"] = str(len(body))
+                conn.request(method, target, body=body or None, headers=headers)
+                resp = conn.getresponse()
+                record["status"] = resp.status
+                self.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    if k.lower() not in HOP_BY_HOP:
+                        self.send_header(k, v)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                while True:
+                    chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
+                    if not chunk:
+                        break
+                    if record["ttft_s"] is None:
+                        record["ttft_s"] = round(time.time() - started, 3)
+                    tail += chunk
+                    if len(tail) > 262144:
+                        del tail[:-262144]
+                    self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                conn.close()
+            except (OSError, http.client.HTTPException) as e:
+                record["error"] = f"{type(e).__name__}: {e}"
+                if record["status"] is None:
+                    try:
+                        self._send_json(502, {"error": record["error"], "backend": b.name})
+                        record["status"] = 502
+                    except OSError:
+                        pass
+            finally:
+                b.in_flight -= 1; b.last_activity = time.time()
+                record["latency_s"] = round(time.time() - started, 3)
+                record.update(extract_metrics(bytes(tail)))
+                record["memory"] = memory_pressure()
+                wrap.log.write(record)
+
+        do_GET = lambda s: s._dispatch("GET")
+        do_POST = lambda s: s._dispatch("POST")
+        do_PUT = lambda s: s._dispatch("PUT")
+        do_DELETE = lambda s: s._dispatch("DELETE")
+        do_PATCH = lambda s: s._dispatch("PATCH")
+
+    return Handler

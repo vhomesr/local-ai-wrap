@@ -1,0 +1,33 @@
+# local-ai-wrap configuration. Copy to local-ai-wrap.toml and edit.
+listen_host = "0.0.0.0"
+listen_port = 8090
+log_path = "local-ai-wrap.jsonl"
+# admin_token = "change-me"   # when set, /wrap/* requires Bearer token
+
+[[backends]]
+name = "polystrata"
+service_name = "PolyStrata"          # Windows service to start/stop
+base_url = "http://127.0.0.1:8080"   # where PolyStrata itself listens
+health_path = "/health"
+idle_timeout_s = 900                 # stop after 15 min without demand; 0 = never
+start_timeout_s = 180
+models = ["qwen4-35b-a3b"]
+default = true
+
+[[backends]]
+name = "strata"
+service_name = "Strata"
+base_url = "http://127.0.0.1:8081"
+health_path = "/health"
+idle_timeout_s = 900
+start_timeout_s = 180
+models = ["strata-qwen4"]
+
+# Command backend example (no Windows service):
+# [[backends]]
+# name = "llamacpp"
+# command = ["C:\\Software\\llama.cpp\\llama-server.exe", "--port", "8082"]
+# base_url = "http://127.0.0.1:8082"
+# health_path = "/health"
+# idle_timeout_s = 600
+# models = ["gemma-4-e2b"]
