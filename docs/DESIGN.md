@@ -2,7 +2,9 @@
 
 Thin front-end/passthrough in front of local inference services
 (PolyStrata, Strata, llama.cpp, ...). One always-on lightweight service;
-heavy inference services run only while in demand.
+heavy inference services run only while in demand. Process-owning backends
+are described here; backends whose lifecycle belongs to another supervisor
+(LM Studio) get their own model in [LMSTUDIO.md](LMSTUDIO.md).
 
 ## Decisions (decided, not settings)
 

@@ -6,7 +6,8 @@ requests transparently (streaming included), stops the service after an
 idle timeout, and JSONL-logs every request with pp/tg/acceptance/memory
 pressure when the backend reports them.
 
-Python 3.11+ stdlib only. Design decisions: [docs/DESIGN.md](docs/DESIGN.md).
+Python 3.11+ stdlib only. Design decisions: [docs/DESIGN.md](docs/DESIGN.md);
+managed LM Studio backends: [docs/LMSTUDIO.md](docs/LMSTUDIO.md).
 
 ## Quick start (Windows)
 
@@ -64,6 +65,12 @@ those packs by itself and re-picks its selected engine, so a "latest" or
 globbed path is drift the wrapper cannot observe. `llama-server.exe` in a
 pack is a thin launcher sitting next to `llama-server-impl.dll` and the ggml
 DLLs: keep the directory whole and never edit files inside a pack.
+
+That recipe makes llama.cpp the wrapper's process. The alternative -- letting
+LM Studio keep its own daemon, engine and models while the wrapper still owns
+which model is resident and when it sleeps -- needs a driver that reconciles
+desired state over `lms` instead of spawning anything. It is designed but not
+implemented: [docs/LMSTUDIO.md](docs/LMSTUDIO.md).
 
 ## Management API
 

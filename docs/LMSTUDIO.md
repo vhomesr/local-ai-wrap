@@ -1,0 +1,265 @@
+# LM Studio under the wrapper
+
+Status: proposed. Design record for running LM Studio as a managed backend
+without the desktop GUI in the loop.
+
+All behaviour below was verified against LM Studio 0.4.32+3 on the
+development box; `lms.exe` CLI commit `8099d2a`.
+
+## Who owns what
+
+The existing struct treats a backend as a process: the wrapper spawns it and
+kills it. LM Studio does not fit that shape -- the unit of load is a *model*
+inside a daemon the wrapper must never kill. So ownership is split:
+
+| Concern | Owner | Mechanism |
+| --- | --- | --- |
+| The daemon (supervisor) | LM Studio | desktop app or `llmster`; wrapper observes only |
+| Engine packs (install/update/delete) | LM Studio | its own provisioning; wrapper never writes packs |
+| Engine *selection* | wrapper, among installed packs | `lms runtime select`, policy-driven |
+| Which model is resident | **wrapper** | `lms load` / `lms unload` |
+| When a model sleeps | LM Studio, verified by wrapper | `--ttl` at load + the existing reaper |
+| HTTP server up/down | **wrapper** | `lms server start` / `stop` |
+| Routing, admission, exclusivity | **wrapper** | `models`, `group`, VRAM budget |
+| LM Studio's own settings | LM Studio | wrapper verifies, never edits |
+
+Two verified properties make this safe:
+
+- Lifecycle is daemon-side. `lms load` succeeded **while the REST server was
+  stopped**, so the wrapper can manage models and treat the server as a
+  separately owned resource.
+- LM Studio enforces a single supervisor itself: `lms daemon up` prints
+  `LM Studio is already running (PID: N); not starting a second daemon.`, and
+  `lms daemon down` refuses with `Please exit LM Studio to stop it.` The
+  wrapper inherits that guarantee and adds no kill path of its own.
+
+## Driver seam
+
+```
+ensure_up()    bounded by start_timeout_s, idempotent
+ensure_down()  drain then stop, idempotent
+state()        re-read cheaply, authoritative
+```
+
+`ServiceDriver` (`sc.exe`) and `CommandDriver` (`Popen`/`terminate`) are
+unchanged. `LmStudioDriver` shells out to `lms.exe` and parses its JSON.
+Everything above the driver -- in-flight accounting, the reaper, metrics
+tails, `/b/<name>/` routing, `default = true`, `check-config` -- is untouched.
+`kind` is inferred (`service_name` -> service, `command` -> command), so
+existing configs behave identically, and no `[runtime.lmstudio]` section means
+the feature is off.
+
+`LmStudioDriver` has **no kill path**. A wedged daemon is reported, not
+killed; restarting it is an operator action unless `allow_daemon_restart =
+true` and the supervisor is `llmster`.
+
+## Config contract
+
+`default` column is the proposed starting point; every row is configurable.
+
+```toml
+[runtime.lmstudio]
+bin                 = "C:/Users/<user>/.lmstudio/bin/lms.exe"
+home                = "C:/Users/<user>/.lmstudio"
+supervisor          = "auto"        # auto | external | llmster
+require_is_daemon   = false         # true => refuse a GUI-hosted supervisor
+server_port         = 1234
+jit                 = "require_off" # require_off | allow
+engine              = "latest-cuda" # or exact "llama.cpp-win-x86_64-nvidia-cuda12-avx2@2.89.0"
+cuda_family         = "auto"        # auto | 13 | 12 | 11 | cpu | vulkan
+engine_drift        = "reload"      # reload | refuse | ignore
+vram_budget_mib     = 7680
+allow_daemon_restart = false
+
+[[backends]]
+kind           = "lmstudio"
+name           = "lmstudio"
+base_url       = "http://127.0.0.1:1234"
+health_path    = "/api/v0/models"   # llama.cpp's /health does not exist here
+models         = ["qwen3-vl-8b-instruct", "qwen3-4b-instruct-2507"]
+resident       = "auto"             # auto = last requested, LRU of one
+idle_timeout_s = 900                # becomes --ttl
+start_timeout_s = 180               # measured 3.27 s for 2.33 GiB; a 35B needs minutes
+drain_timeout_s = 30
+group          = "gpu0"             # exclusivity domain, shared with service backends
+exclusive      = true
+identifier     = "wrap-lmstudio"    # default wrap-<name>
+server_idle_timeout_s = 1800        # 0 = keep the server up
+
+[runtime.lmstudio.load]              # 1:1 with verified `lms load` flags
+context_length = 8192
+gpu            = "max"               # off | max | 0..1
+parallel       = 1
+speculative    = "off"               # off | mtp | simple (+ draft model)
+```
+
+## Reconcile loop
+
+```
+ensure_up():
+    observe  = lms daemon status --json          # {status, pid, isDaemon, version}
+    assert supervisor mode against observe       # fail closed, name the mismatch
+    assert jit off                               # http-server-config.json
+    resolve_engine_policy()                      # select if drift, per engine_drift
+    if lms server status != running: lms server start -p <port>
+    actual = lms ps --json                       # the only truth about residency
+    if desired not in actual:
+        if any other instance in this group: drain_and_unload(it)   # exclusive
+        estimate = lms load <key> --estimate-only
+        if estimate.gpu_bytes > budget: refuse, naming numbers       # never thrash
+        lms load <key> -c.. --gpu.. --parallel.. --ttl.. --identifier.. -y
+    wait for identifier in lms ps --json, bounded by start_timeout_s
+```
+
+`ensure_down()`: wait until `queued == 0 && status == "idle"` and the wrapper
+has no in-flight request (bounded by `drain_timeout_s`), then
+`lms unload <identifier>`. If the drain window expires, refuse and log --
+never kill. Then, if `server_idle_timeout_s` elapsed with nothing resident,
+`lms server stop`.
+
+## Never two models/engines
+
+Three distinct sources, three rules:
+
+| Source | Rule |
+| --- | --- |
+| LM Studio JIT loading (any client request loads a model) | `jit = "require_off"`. Verified consequence: with JIT off, `/v1/models` lists only resident models, so passthrough stops advertising unloaded models |
+| Switching models while another is resident | one `resident` per lmstudio backend; `lms unload --all` for the group before loading a different key |
+| Two backends sharing the GPU (LM Studio vs PolyStrata `:8080` vs Strata `:8081`) | `group` admission -- at most one resident member per group, tracked by the wrapper, because neither product knows the other exists |
+
+Supporting guarantees: per-backend single-flight load (existing lock), a fixed
+`--identifier` so identifier-level duplicates cannot exist, concurrency via
+`--parallel` rather than a second instance, and an `--estimate-only` pre-flight
+(verified: `Estimated GPU Memory: 3.34 GiB`) against `vram_budget_mib`.
+
+`exclusive = false` is the opt-out for cards with room to spare or CPU/Vulkan
+packs, at which point residency is bounded by the VRAM budget instead of
+count.
+
+## Sleep contract
+
+Deliberately two-layer, one primary:
+
+1. **Primary -- LM Studio's evictor.** `--ttl <idle_timeout_s>` at load,
+   echoed back as `ttlMs`. It drains correctly and survives a wrapper crash:
+   if this process dies, models still sleep.
+2. **Backstop -- the existing reaper.** Each `reaper_interval_s` read
+   `lms ps --json`; unload when `lastUsedTime` is stale and nothing is
+   in flight. This is not decorative: a model loaded by hand via `lms load`
+   **without** `--ttl` never unloads, so an operator-load or a mis-set TTL
+   would otherwise pin VRAM indefinitely. Every stop is logged as an
+   `idle_stop` event with its reason (`ttl`, `reaper`, `switch`, `manual`).
+
+The record the reconciler consumes, from a real load:
+
+```json
+{"modelKey":"qwen3-4b-instruct-2507","identifier":"wraptest","engine":"llama.cpp",
+ "ttlMs":120000,"lastUsedTime":1797937661545,"status":"idle","queued":0,
+ "parallel":4,"contextLength":4096,"architecture":"qwen3","engineConfigFileEnabled":false}
+```
+
+## Engine policy
+
+`engine = "latest-cuda"` resolves at reconcile time: scan
+`<home>/extensions/backends/llama.cpp-win-x86_64-*` for available families and
+versions, rank by `cuda_family`, compare with the app's current selection, and
+on mismatch run `lms runtime select` -- the sanctioned write path. The wrapper
+never edits `backend-preferences-v2.json`; reading it for drift detection is
+observation, not an API.
+
+`engine_drift` decides what happens next: `reload` (unload the resident model,
+reload on the new engine, log `reengine`), `refuse` (fail `ensure_up` until an
+operator acknowledges), or `ignore`. A missing pack directory fails with
+`engine pack missing: <name>@<ver>` plus the `lms runtime get` remedy, and
+never silently substitutes another engine.
+
+Pin-by-default is not paranoia here: during this design the app self-updated
+0.4.31 -> 0.4.32+3, installed `nvidia-cuda-avx2@2.89.0` and
+`nvidia-cuda13-avx2@2.89.0`, and flipped its selected engine to CUDA 13
+without being asked.
+
+## Discovery and fail-closed validation
+
+`lms ls --json` supplies `modelKey, publisher, path, sizeBytes, architecture,
+quantization, vision, trainedForToolUse, maxContextLength, variants,
+selectedVariant`. `check-config` refuses, naming each problem:
+
+- a model claimed by two backends -- that is the double-start bug in config form;
+- a `modelKey` LM Studio does not know (typo, or deleted from disk);
+- `context_length > maxContextLength`;
+- an `architecture` the configured engine cannot run. `strata-ple`, `qwen4exp`
+  and `dflash` have zero presence in any installed llama.cpp pack, so those
+  models belong to PolyStrata and must never be routable to an LM Studio
+  backend. `excluded_archs` / `loadable_archs` per runtime; the stdlib GGUF
+  header parser already in this repo can confirm arch from disk instead of
+  trusting `lms ls` alone.
+
+`GET /wrap/models` returns the merged view across all backend kinds --
+resident?, state, arch, ctx, size, ttl, lastUsedTime, engine. `GET
+/wrap/runtime` reports supervisor mode (`isDaemon`), version, selected engine
+pack, and policy drift. Auth is the existing `admin_auth` switch; no new secret.
+
+## Supervisor modes -- the headless question
+
+Verified: `lms daemon status --json` returns `{"status":"running","pid":N,
+"isDaemon":bool,"version":...}`, and `isDaemon` distinguishes the two hosting
+modes.
+
+- **`external` (works today, nothing to install).** The desktop app hosts the
+  service; the wrapper only ever manages models and the HTTP server, and never
+  starts or stops the supervisor. All lifecycle commands were exercised
+  against this mode successfully. No window interaction is required, but an
+  Electron process is present and its updater self-updates the product.
+- **`llmster` (true headless, requires an install).** llmster is a separate
+  product located via `.internal/llmster-install-location.json`, which is
+  absent on this box. Without it, `lms daemon up` cannot host a GUI-free
+  daemon, and with the app running it explicitly declines to start a second
+  daemon. Installing it is what buys "no GUI process at all" plus
+  `lms daemon up/down` control.
+- **`auto` (proposed default).** Use whichever supervisor is running; if none
+  is, start one only when llmster is installed; `require_is_daemon = true`
+  tightens this to llmster-only.
+
+Recommendation: ship `auto` + `require_is_daemon = false` so the wrapper is
+usable today, and let an operator flip to llmster later. Do not install
+llmster as part of this feature -- it is a second vendor runtime with its own
+updater, and everything the wrapper needs already works against `external`.
+
+## Failure semantics
+
+Failures surface as 502 with the failing stage named, bounded by
+`start_timeout_s` -- never a hang, matching the existing backends:
+`supervisor not running`, `supervisor mode mismatch (expected llmster, desktop
+app is hosting)`, `jit loading enabled`, `engine pack missing <name>@<ver>`,
+`guardrail refused load`, `vram budget exceeded (need X, budget Y)`,
+`unload drain timeout`.
+
+## Phasing
+
+1. **Discovery, read-only.** `lms ls/ps/daemon status --json` parsing,
+   `/wrap/models`, `/wrap/runtime`, `check-config` validation. No lifecycle risk.
+2. **LmStudioDriver.** ensure_up/down, JIT assertion, exclusivity within its
+   own backends, TTL + reaper sleep, server ownership.
+3. **Engine policy** with drift modes and reload-on-engine-change.
+4. **Cross-backend admission groups** (LM Studio vs PolyStrata vs Strata on one
+   GPU) plus `--estimate-only` pre-flight against `vram_budget_mib`.
+5. **Hardening.** A fake `lms` stub in the test suite emitting the verified
+   JSON above, so driver logic is deterministic without LM Studio installed;
+   plus a golden test parsing `lms load --help`, so a CLI rename breaks CI
+   instead of production (the CLI moved `f2451dc` -> `8099d2a` during this work).
+
+## Non-goals
+
+No engine pack install/update/delete. No writing LM Studio's settings or state
+files -- verify and instruct, never fight a running app (in particular leave
+`cli-pref.json`'s `autoStartServer` alone; the wrapper owns the server).
+No killing of processes the wrapper did not spawn. No GUI automation. No TLS.
+
+## Open questions
+
+- Does `resident = "auto"` need a per-backend pin (`resident = "<key>"`) warm at
+  startup, or is cold-start-on-first-request always acceptable given load times?
+- Should the wrapper expose LM Studio's `/v1/models` verbatim when JIT is off
+  (loaded-only), or synthesise the list from its own model table?
+- `group` admission today is VRAM-count based; should it later consume
+  `lms runtime survey --json` for device-level truth on multi-GPU boxes?
