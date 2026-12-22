@@ -172,10 +172,21 @@ choose from cannot disagree about what the store holds.
 Consumer discovery (`GET /v1/models`, [DISCOVERY_PROXY.md](DISCOVERY_PROXY.md))
 queries each backend's native catalog, namespaces the results as
 `<namespace>/<backend-native ID>` and returns one consolidated OpenAI-style
-list. It namespaces and aggregates; it keeps no second persistent registry, and
-it never loads a model to prove one exists. Notably it does **not** ask LM
-Studio's own `GET /v1/models`: with JIT off that endpoint lists resident models
-only, and was measured returning an empty list while the store held 14+ models.
+list. It namespaces and aggregates; it never loads a model to prove one exists,
+and it never starts LM Studio's REST server or supervisor to answer a list -- the
+store is listable while everything is stopped, through `lms ls --json`. Notably
+it does **not** ask LM Studio's own `GET /v1/models`: with JIT off that endpoint
+lists resident models only, and was measured returning an empty list while the
+store held 14+ models.
+
+What it keeps across restarts is a **cache**, not a registry: the last
+successful enumeration, written out so a restarted wrapper can answer from it
+marked `stale` instead of probing (or, failing that, falling back to declared
+routes). The distinction is the point -- backend-native rows are a snapshot of
+LM Studio's words with an age attached, they yield the moment it answers, and
+they carry no identity or capability authority of their own. See
+[Persistent last-good catalog](DISCOVERY_PROXY.md#persistent-last-good-catalog);
+this is specified and not yet implemented.
 
 The `/wrap/models` readout is operator-facing and separate from that consumer
 list: it may show catalog-only entries, residency and admission diagnostics, and

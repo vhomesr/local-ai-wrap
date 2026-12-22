@@ -56,10 +56,24 @@ heavy inference services run only while in demand.
   results as `<namespace>/<backend-native ID>`, and returns one consolidated
   OpenAI-shaped list. Listing and routing share one implementation, so any ID a
   client discovers resolves back to the same `(backend, native ID)` pair; the
-  wrapper never loads a model or starts a backend to list it, and never exposes
-  backend paths or metadata in that response. Answers are cached per backend for
+  wrapper never loads a model to list it, and never exposes backend paths or
+  metadata in that response. Answers are cached per backend for
   `[discovery].ttl_s`, and `refresh=1` is honoured only on `/wrap/models`, the
   richer management readout that carries residency, TTL and provenance.
+- **Listing never wakes an engine, and remembering is how that stays free.**
+  Starting a backend is what an inference request earns, not what a model list
+  costs: these engines are tens of GB resident and minutes to cold start, and
+  OpenAI clients list models on startup and on an interval. So the answer must
+  be available without touching the backends, which means the last successful
+  enumeration has to be written to disk and reloaded as `stale` -- otherwise a
+  wrapper restart erases the only thing that made the rule cheap to keep, and the
+  first request after boot is a probe of every engine on the box. Today's cache
+  is in-process only (a restart re-probes, and backends that are down fall back
+  to declared routes); the persisted cache is specified in
+  [DISCOVERY_PROXY.md](DISCOVERY_PROXY.md#persistent-last-good-catalog) and is
+  not implemented yet. The snapshot is a cache and never a registry: its rows are
+  stale by definition, yield to any backend that answers, and never satisfy
+  `refresh=1`.
 - **Metrics JSONL, append-only.** One line per proxied request:
   timestamps, backend, model (the ID the client asked for), `native_model` (the
   backend's own ID, only when it differs), `route` (how it was chosen:

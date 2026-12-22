@@ -53,6 +53,11 @@ models = ["strata-qwen4"]
 # is asked at most once per ttl_s however many clients ask. Both knobs are
 # anti-storm settings, which is why refresh=1 is not offered to consumers: it is
 # on /wrap/models, where an operator re-reads the catalogs after a download.
+# Known limit: this cache lives in the process, so a restart re-probes every
+# backend, and one that is stopped then contributes only its declared `models`
+# rows instead of the catalog it last really had. Persisting the last successful
+# enumeration is the next iteration: docs/DISCOVERY_PROXY.md, "Persistent
+# last-good catalog".
 # [discovery]
 # ttl_s = 5.0                        # how long one backend's answer is reused
 # timeout_s = 5.0                    # how long a probe may take before it fails

@@ -10,9 +10,13 @@ It has two deliberate responsibilities:
 2. present one consumer model-discovery endpoint across those backends.
 
 The second responsibility is an aggregation layer, not a new model registry.
-The wrapper discovers models from the backends just in time, applies the public
-namespace mapping, and returns one consolidated list of models addressable
-through the proxy.
+The wrapper discovers models from the backends, applies the public namespace
+mapping, and returns one consolidated list of models addressable through the
+proxy -- and it remembers the last successful enumeration, because the engines
+behind that list are the expensive things on the box. A model list is the most
+frequent request a client makes and the least justified reason to start one: if
+answering `GET /v1/models` can cost a cold start, the wrapper is not a thin
+front-end, it is a throttle on its own hardware.
 
 Inference remains transparent: after resolving the public model ID to a backend
 and its native model ID, the request and response are forwarded without the
@@ -44,6 +48,32 @@ authority: discovery reuses the same cached observation rather than adding a
 third path. The config syntax the open items below asked for is recorded in
 [Config schema as implemented](#config-schema-as-implemented).
 
+### Not yet true, and the point of the next iteration
+
+The cache described above is **in-process**. It prevents a polling storm while
+the wrapper runs, and it is worthless across a restart: the wrapper comes back
+with no memory of what the backends said, re-probes every one of them, and if
+they are stopped the consumer list degrades to whatever `models = [...]` happens
+to declare. That is the wrong trade, because these engines are the expensive
+things on the box -- a probe that tempts an engine awake to answer a *list*
+request costs gigabytes and minutes, and buys the client nothing a cached answer
+could not have.
+
+Two requirements follow, and they are the reason this section exists:
+
+1. **Enumerating must never be the reason an engine starts.** Today the default
+   already says no (`discovery_start_backend = false`), but it is an opt-in
+   knob on the same code path that probes; the requirement is stronger than the
+   default, see [Enumeration must not wake an engine](#enumeration-must-not-wake-an-engine).
+2. **The last successful enumeration must outlive the process.** The wrapper
+   needs to remember, per backend, what it last saw succeed, and serve that --
+   marked as what it is -- instead of rediscovering it or inventing it from
+   config. See [Persistent last-good catalog](#persistent-last-good-catalog).
+
+Neither changes the shape of the consumer response: it stays one consolidated
+OpenAI-shaped list from every backend's own catalog. What changes is how much of
+that list can be answered without touching a backend at all.
+
 ## Settled boundaries
 
 ### The wrapper owns
@@ -57,6 +87,8 @@ third path. The config syntax the open items below asked for is recorded in
 - inactivity policy, TTL and reaper behavior;
 - collision handling across backend catalogs;
 - the shape of the consolidated OpenAI-compatible discovery response;
+- the persisted last-good catalog snapshot -- owned as a cache, with no
+  authority over what a backend says about itself;
 - wrapper management views under `/wrap/*`;
 - reporting backend discovery or lifecycle failures honestly.
 
@@ -253,15 +285,19 @@ backend where the API permits an absent model.
 bounded cache to prevent polling storms. It does not mean spawning one probe per
 model or retaining a durable registry.
 
-Recommended first implementation:
+As implemented:
 
-- one discovery cache per backend;
+- one discovery cache per backend (`discovery._Cache`);
 - concurrent discovery requests share one refresh;
-- configurable short TTL;
+- configurable short TTL (`[discovery].ttl_s`);
 - `refresh=1` only on the management endpoint, not as a consumer contract;
-- preserve the last successful backend snapshot only if the response marks it
-  stale and reports the current failure;
+- the last successful snapshot is preserved across a failed probe, marked
+  `stale`, with the current failure reported beside it;
 - never silently present stale data as live.
+
+That list is complete **within one process**. The gap is the word "preserve":
+preservation today ends when the wrapper exits, which makes the first list
+request after a restart the most expensive and least honest one it can answer.
 
 Partial failure policy must be explicit in the response/telemetry:
 
@@ -273,6 +309,99 @@ Partial failure policy must be explicit in the response/telemetry:
   through `/wrap/models` and the metrics log instead. The consumer still gets an
   honest list -- a failed backend's declared routes appear labelled `configured`,
   never as a live catalog, and never as an empty success.
+
+## Enumeration must not wake an engine
+
+Demand-driven lifecycle is the wrapper's reason to exist: a proxied **inference**
+request is demand, so it may start a service, spawn a command backend, or ask LM
+Studio to load a model. A request to **list** models is not demand for anything.
+It is the most frequent request an OpenAI client makes -- on startup, on an
+interval, and from every tool on the LAN -- and the engines behind it are the
+expensive things on the box: hundreds of MB to tens of GB resident, seconds to
+minutes to cold start, and an idle reaper that stops them again minutes later. A
+listing that wakes one converts a free answer into a memory incident, and a
+client polling every 30 seconds converts that into a thrash.
+
+So the invariant is absolute, not a default to be reconsidered:
+
+- no managed backend is started, and no LM Studio model is loaded, to answer a
+  model list -- with or without `?refresh=1`, cold start or warm, whatever the
+  configured mode;
+- `discovery_start_backend` remains opt-in per backend and defaults to false,
+  but it exists for the operator who genuinely wants "a catalog is worth a cold
+  start", not as a convenience for the implementation; the persistent cache
+  below removes the only argument that made it tempting;
+- LM Studio specifically: never start its REST server, never start its
+  supervisor, and never ask its resident-only `GET /v1/models`. The store is
+  listable while everything is stopped, through `lms ls --json`;
+- what a listing may do is read memory, read the persisted last-good catalog,
+  and issue a GET to something that is already up.
+
+The verifiable form of this, which is what the tests must assert rather than
+imply: with every backend stopped and a persisted catalog on disk,
+`GET /v1/models` returns that catalog and **no** service start, process spawn or
+`lms` load/server command is issued -- `started_for_discovery = false` on every
+row of `/wrap/models`, and an empty start-command list on the stubs.
+
+## Persistent last-good catalog
+
+**What it is.** A per-backend record of the last enumeration that *succeeded*,
+written to disk by the wrapper and reloaded at startup. It exists so that the
+answer to `GET /v1/models` does not depend on the wrapper having been alive long
+enough to ask, and so that asking is rare rather than mandatory.
+
+**What it is not.** Not a model registry. The backends remain the only authority
+for what exists, what it is called and what it can do; the file is a snapshot of
+their words, kept to be *honest about age*, never to be believed. It must never
+override a backend that is answering, never be merged into a live catalog (a
+model deleted while the wrapper was down disappears the moment that backend
+replies), and never satisfy `refresh=1` -- a refresh asks, and reports what it
+heard or the failure.
+
+Reconciling this with the non-goal below ("no durable wrapper-owned model
+registry"): that non-goal forbids a durable store whose rows *are* the identity
+and metadata of the fleet. A cache whose rows are marked `stale`, expire into
+irrelevance, and yield to any backend that answers is the opposite of that -- it
+is the mechanism that keeps the wrapper from needing the backends at all.
+
+**Required contents, per backend.** Enough to rebuild the row exactly as it was
+discovered -- native ID, namespace, public ID, the source and endpoint that
+produced it, untouched backend metadata -- plus when it succeeded, so
+`age_s` can be computed against *real* elapsed time rather than process
+lifetime. A snapshot without its timestamp is how a three-week-old catalog
+becomes today's answer.
+
+**Required behavior.**
+
+- Written **only** after a successful enumeration, and never by a `configured`,
+  `failed`, or `off` catalog -- persisting an invented row is how the cache
+  starts lying.
+- Written atomically (temp file then replace): a crash between the two must not
+  leave a half-written file that a later start trusts, because a cache that can
+  lie is worse than no cache.
+- Loaded at startup marked `stale`, never `live` or `cached`, with `age_s`
+  measured from the recorded success and an `error`/note saying it was restored
+  rather than probed.
+- Unreadable, corrupt, or version-mismatched state is treated as **absent**:
+  log it, fall back to the declared routes labelled `configured`, and continue
+  serving. Never guess.
+- Absence from a restored catalog must not refuse a request. `stale` is
+  "cannot tell", the same standing as `configured` and `failed`, so a model
+  deleted while the wrapper was down stays routable until some backend says
+  otherwise -- which is the existing rule, and persistence must not quietly
+  upgrade it to positive evidence.
+- Bounded and small: the fields needed to answer a list, nothing else. It must
+  not become a place to accumulate backend metadata, and it must never contain
+  secrets or anything the consumer response is forbidden to show (paths,
+  settings files, tokens, command lines) -- not because the consumer would see
+  them, but because this file outlives the process and gets copied around.
+
+**Open config decisions** (deliberately not chosen here, to be settled with the
+implementation the way the last batch was): where the file lives and how it is
+named -- a `cache_path` under `[discovery]`, defaulting beside `log_path`, is the
+shape the rest of the config would suggest -- and whether persistence is on by
+default or a `cache_persist` switch. The honest default argument is "on": the
+whole reason this exists is that the alternative costs engine starts.
 
 ## Separation from `/wrap/models`
 
@@ -322,7 +451,12 @@ authority.
 - Management views remain under the existing `admin_auth` policy.
 - Discovery may start a managed backend only according to declared lifecycle
   policy; it must never load a model, edit backend settings or start the LM
-  Studio supervisor.
+  Studio supervisor. The standing rule is
+  [Enumeration must not wake an engine](#enumeration-must-not-wake-an-engine),
+  and the persisted catalog exists so that this rule costs nothing to keep.
+- The persisted last-good catalog is on disk and outlives the process, so it
+  inherits the same disclosure rule as the consumer response: it holds the
+  fields needed to list models, and never a secret or a credential.
 
 ## Implementation plan
 
@@ -378,9 +512,89 @@ As shipped; each step names where it landed.
 - `/wrap/models` remains richer and separate from consumer `/v1/models`.
 - No discovery response exposes local paths or backend private configuration.
 
+These are all met and covered by `tests/test_discovery.py`. The criteria for the
+persistent cache are **not** met yet and are listed with their implementation
+steps in [Next iteration](#next-iteration-the-persistent-last-good-catalog), so
+this section stays a description of what is actually tested.
+
+## Next iteration: the persistent last-good catalog
+
+Requirements are in
+[Persistent last-good catalog](#persistent-last-good-catalog) and
+[Enumeration must not wake an engine](#enumeration-must-not-wake-an-engine).
+What is missing, in build order:
+
+1. Decide the config surface: where the state file lives (`[discovery].cache_path`
+   defaulting beside `log_path` is the shape the rest of the config suggests),
+   whether persistence is on by default, and the file's `version` field. Fail
+   closed on anything malformed, as every other key does.
+2. Add save/load to `DiscoveryService`: save only the rows of a catalog that
+   reached `live`, atomically; load at startup into the per-backend cache marked
+   `stale`, with the recorded success time so `age_s` is real elapsed time.
+3. Make the load path refuse to believe itself: a restored row must never be
+   `live` or `cached`, must never satisfy `refresh=1`, must never be merged with
+   a live catalog, and must never refuse a request for absence -- `stale` keeps
+   its "cannot tell" standing.
+4. Treat a corrupt, truncated or version-mismatched file as absent, with a
+   warning in the log and in `/wrap/models`, and keep serving from declared
+   routes. The failure mode to design for is a half-written file after a crash,
+   not a missing one.
+5. Give `/wrap/models` and `event: "discovery"` the extra facts an operator
+   needs from this: the persisted snapshot's age, whether the current answer came
+   from disk or from a probe, and how long the wrapper has been unable to reach
+   that backend.
+6. Add the tests below, then the invariant test that makes the whole exercise
+   worthwhile: with every backend stopped, a cold `GET /v1/models` answers from
+   the persisted catalog and issues no start, no spawn and no load.
+
+Acceptance criteria not yet met:
+
+- A wrapper restart with all backends stopped still returns the last successful
+  enumeration, each row marked `stale` with a truthful age.
+- A successful enumeration updates the persisted snapshot; a failed one never
+  does, and never erases it.
+- A `configured`, `failed` or `off` catalog never contributes rows to the
+  snapshot.
+- A corrupt or truncated state file degrades to "no cache" with a warning, and
+  the wrapper still starts.
+- A model added upstream after the last write appears only once that backend
+  answers; a restored row is never preferred over a live one.
+- A model deleted upstream while the wrapper was down is still routable from the
+  restored catalog until the backend says otherwise -- and is refused once the
+  backend answers without it.
+- Cold-start `GET /v1/models` with every backend stopped issues no service start,
+  no process spawn, no `lms load` and no `lms server start`
+  (`started_for_discovery = false` on every row).
+- Nothing in the persisted file is absent from the consumer response's
+  disclosure rules, and the file contains no secret.
+
+## Smaller known gaps, recorded while they are still small
+
+Found during review of the discovery work; none of them block it, and they are
+unrelated to the cache:
+
+- `install` builds the service binPath as `--config "<path>"` (space-separated),
+  but `service.py` recovers the path only from a `--config=<path>` argv token and
+  its `argparse` block is never used. A registered service would therefore
+  resolve `local-ai-wrap.toml` against its own working directory
+  (`C:\Windows\System32`) and fail at startup. Nothing covers this path today:
+  no test touches `install` or `service.py`, and both interpreters here lack
+  pywin32, so `install` currently prints the NSSM recipe instead of registering.
+- `tests/test_lmstudio.py`'s `lm_config` helper leaves `log_path` at its default,
+  so the LM Studio tests append real metrics lines into the repo working
+  directory (`local-ai-wrap.jsonl`, gitignored). `tests/test_discovery.py`'s
+  equivalent helper pins it to `tmp_path`; that helper should do the same.
+- pywin32 is not installed in the project venv, and the venv has no `pip` (it is
+  uv-managed), so the README's `pip install pywin32` line needs the uv spelling
+  on a machine like this one.
+
 ## Explicit non-goals
 
-- a durable wrapper-owned model registry;
+- a durable wrapper-owned model **registry** -- a store whose rows are the
+  fleet's identity and metadata. A persisted last-good *cache* is required (see
+  [Persistent last-good catalog](#persistent-last-good-catalog)) and is not this:
+  its rows are marked stale, they yield to any backend that answers, and they
+  carry no authority of their own;
 - copying all backend metadata into static config;
 - model capability invention;
 - model-file management;
