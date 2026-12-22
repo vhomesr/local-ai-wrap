@@ -1511,6 +1511,94 @@ def test_the_reaper_trusts_the_fresher_of_the_two_clocks(tmp_path):
     assert ("unload", "wrap-lm") in driver.calls
 
 
+def test_the_log_records_the_ttl_firing_not_only_our_own_unloads(tmp_path):
+    """`--ttl` is invisible unless someone watches `lms ps`; the reaper does."""
+    row = ps_record("m", identifier="wrap-lm")
+    log = tmp_path / "log.jsonl"
+    cfg = Config(listen_port=0, log_path=str(log), backends=[
+        Backend(name="lm", base_url="http://127.0.0.1:1", kind="lmstudio",
+                identifier="wrap-lm", models=["m"], idle_timeout_s=60.0)])
+    driver = FakeDriver(rows=[row])
+    wrap = Wrap(cfg, driver=driver)
+    wrap._reap_lmstudio(time.time())                  # sees it resident
+    driver.rows = []                                  # LM Studio's evictor took it
+    wrap._reap_lmstudio(time.time() + 5)
+    events = [json.loads(x) for x in log.read_text().splitlines()]
+    slept = [e for e in events if e.get("event") == "sleep"]
+    assert slept and slept[0]["model"] == "m" and slept[0]["reason"] == "evicted"
+    assert slept[0]["resident_for_s"] >= 5
+    # and no second event if it stays gone
+    wrap._reap_lmstudio(time.time() + 10)
+    events = [json.loads(x) for x in log.read_text().splitlines()]
+    assert len([e for e in events if e.get("event") == "sleep"]) == 1
+
+
+def test_our_own_unload_is_logged_once_not_as_a_mysterious_sleep(tmp_path):
+    """The reaper's idle_stop already explains that one; no follow-up sleep."""
+    row = ps_record("m", identifier="wrap-lm")
+    row["lastUsedTime"] = int((time.time() - 3600) * 1000)
+    log = tmp_path / "log.jsonl"
+    cfg = Config(listen_port=0, log_path=str(log), backends=[
+        Backend(name="lm", base_url="http://127.0.0.1:1", kind="lmstudio",
+                identifier="wrap-lm", models=["m"], idle_timeout_s=1.0)])
+    driver = FakeDriver(rows=[row])
+    wrap = Wrap(cfg, driver=driver)
+    wrap._reap_lmstudio(time.time())                  # unloads it
+    wrap._reap_lmstudio(time.time() + 1)              # now it is gone
+    events = [json.loads(x) for x in log.read_text().splitlines()]
+    assert [e["event"] for e in events] == ["idle_stop"], events
+
+
+def test_a_switch_is_logged_as_the_old_model_leaving(tmp_path):
+    log = tmp_path / "log.jsonl"
+    cfg = Config(listen_port=0, log_path=str(log), backends=[
+        Backend(name="lm", base_url="http://127.0.0.1:1", kind="lmstudio",
+                identifier="wrap-lm", models=["m", "n"], idle_timeout_s=60.0)])
+    driver = FakeDriver(rows=[ps_record("m", identifier="wrap-lm")])
+    wrap = Wrap(cfg, driver=driver)
+    wrap._reap_lmstudio(time.time())
+    driver.rows = [ps_record("n", identifier="wrap-lm")]      # switched
+    wrap._reap_lmstudio(time.time() + 3)
+    events = [json.loads(x) for x in log.read_text().splitlines()]
+    slept = [e for e in events if e.get("event") == "sleep"]
+    assert len(slept) == 1 and slept[0]["model"] == "m" and slept[0]["reason"] == "switch"
+
+
+def test_runtime_view_shows_what_we_loaded_ourselves(tmp_path):
+    """Phase 2 loads models, so its own rows must be visible without `lms ps`."""
+    cfg = lm_config(tmp_path)
+    obs = observe(cfg.lmstudio, FakeClient(
+        store=[ls_record()],
+        loaded=[ps_record(MODEL), ps_record("gui-thing", identifier="chat")]))
+    view = lmstudio.runtime_view(cfg, obs, FakeDriver(cfg.lmstudio))
+    assert [r["modelKey"] for r in view["resident"]] == [MODEL]
+    assert view["resident"][0]["idle_for_s"] < 60
+    assert view["resident"][0]["identifier"] == "wrap-lmstudio"
+    assert [r["identifier"] for r in view["unmanaged_loaded"]] == ["chat"]
+    assert view["loaded_count"] == 2
+
+
+def test_cli_output_is_decoded_as_utf8(tmp_path, monkeypatch):
+    """`lms` writes UTF-8; the default here is the ANSI codepage (observed crash)."""
+    import subprocess as sp
+
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(kw)
+        return sp.CompletedProcess(cmd, 0, json.dumps([{"modelKey": "café-✓-7b"}]), "")
+
+    monkeypatch.setattr(lmstudio.subprocess, "run", fake_run)
+    home = make_home(tmp_path)
+    rows = lmstudio.LmsClient(lmstudio.LmsRuntime(home=str(home))).ls()
+    assert rows[0]["modelKey"] == "café-✓-7b"          # mangled, or it raised
+
+    driver = make_driver(tmp_path)
+    driver.load("m", "wrap-x", ttl_s=60)
+    assert calls[-1]["encoding"] == "utf-8" and calls[-1]["errors"] == "replace"
+    assert calls[0]["encoding"] == "utf-8"
+
+
 def test_resident_pin_refuses_a_different_model_rather_than_loading_it(tmp_path):
     """resident = "x" is a promise about which model is warm, not a hint."""
     cfg = lm_config(tmp_path, models=(MODEL, "other-model"),

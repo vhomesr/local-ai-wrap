@@ -48,10 +48,10 @@ so a model that is downloaded but claimed by nobody, or claimed by a backend
 whose engine cannot run it, is visible instead of silently unreachable.
 `/wrap/runtime` reports what LM Studio says about itself -- supervisor mode and
 version, the selected engine pack versus the policy, the REST server's port,
-whether this process started it, and anything loaded outside the wrapper. Both
-are read-only, both are gated by the same `admin_auth` switch as the rest of
-`/wrap/`, and neither can change anything: discovery costs one `lms` call per
-`snapshot_ttl_s`, not per request.
+whether this process started it, which model is resident and for how long, and
+anything loaded outside the wrapper. Both are read-only, both are gated by the
+same `admin_auth` switch as the rest of `/wrap/`, and neither can change
+anything: discovery costs one `lms` call per `snapshot_ttl_s`, not per request.
 An `lmstudio` backend is served on demand the same way a process backend is:
 the first request for a model loads it (bounded by `start_timeout_s`), `--ttl`
 puts it to sleep again, and the wrapper stops the REST server only if it started

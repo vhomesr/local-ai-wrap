@@ -60,11 +60,14 @@ convention (`MUTATING` in `local_ai_wrap/lmstudio.py`):
 | `load()` | `lms load <key> -c <ctx> --gpu <g> --parallel <n> --ttl <s> --identifier <id> -y` | unset gpu/parallel omit the flag; `--ttl` >= 1 or the call is refused |
 | `unload()` | `lms unload <identifier>` | never `--all`, never an unnamed unload |
 
-Two verified details shape it. `lms` has no global `--json` -- only
+Three verified details shape it. `lms` has no global `--json` -- only
 `ls`/`ps`/`daemon status`/`server status` take it -- so the driver judges a
 mutating call by its exit code and keeps the text only for the error message.
 And `-y` is not courtesy: without it a model key matching two variants makes the
-CLI prompt, and a prompt inside a service is a hang.
+CLI prompt, and a prompt inside a service is a hang. And the CLI writes UTF-8
+while Python's default on this platform is the ANSI codepage, so both call sites
+decode UTF-8 explicitly -- observed the hard way, when a box-drawing byte in
+`lms load`'s output killed a reader thread inside a live load.
 
 `LmStudioDriver` has **no kill path**. A wedged daemon is reported, not
 killed; restarting it is an operator action unless `allow_daemon_restart =
@@ -199,9 +202,14 @@ Deliberately two-layer, one primary:
    can be mis-set, and a request that died mid-generation leaves a row that LM
    Studio's clock may not evict the way the operator expects. It unloads only
    the wrapper's own identifiers -- a model the operator loaded by hand stays
-   LM Studio's, exactly like the REST server. Every stop is logged as an
-   `idle_stop` event with its reason (`ttl`, `reaper`, `switch`, `manual`) and
-   its outcome.
+   LM Studio's, exactly like the REST server.
+  Every stop is logged, and the two kinds are told apart: one this process
+  caused is an `idle_stop` (`reason`: `reaper`, `outcome`:
+  `unloaded`/`busy`/`absent`), and one that simply happened -- LM Studio's TTL
+  firing, or a model replaced -- is a `sleep` event with its reason (`evicted`,
+  `switch`) and how long the model was resident. Without the second kind a TTL
+  eviction leaves no trace in the wrapper's log, and "why was it cold at 9 a.m."
+  becomes guesswork.
 
 The record the reconciler consumes, from a real load:
 
@@ -432,9 +440,11 @@ and `guardrail refused load` / `vram budget exceeded (need X, budget Y)`
 Every action the driver takes is written to the metrics log so an operator can
 reconstruct a night from the file alone: `resident` (`action`: `loaded`),
 `idle_stop` (`reason`: `reaper`, `outcome`: `unloaded`/`busy`/`absent`,
-`idle_for_s`), `server_stop` (`reason`: `idle`), `server_stop_failed`
-(`error`). `/wrap/runtime` echoes `driver.server_started_by_us`, which is the
-question to ask first when the server is behaving oddly.
+`idle_for_s`), `sleep` (`reason`: `evicted`/`switch`, `resident_for_s` -- the
+model left without an unload of ours), `server_stop` (`reason`: `idle`),
+`server_stop_failed` (`error`). `/wrap/runtime` echoes
+`driver.server_started_by_us`, which is the question to ask first when the
+server is behaving oddly, and `resident`, which is what is warm right now.
 
 ## Phasing
 

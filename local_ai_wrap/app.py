@@ -523,6 +523,10 @@ class Wrap:
         self._snapshot: lmstudio.Observation | None = None
         self._snapshot_at = 0.0
         self._snapshot_lock = threading.Lock()
+        # backend name -> (modelKey, when the reaper first saw it). Only use is
+        # honest log events: a model disappearing without an unload of ours is
+        # the TTL firing, and an operator should see that in the log.
+        self._resident_seen: dict[str, tuple[str, float]] = {}
 
     # -- LM Studio observation (read-only; None when not configured)
     def lmstudio_client(self) -> lmstudio.LmsClient | None:
@@ -674,7 +678,29 @@ class Wrap:
             return
         for b in backends:
             row = next((r for r in rows if r.get("identifier") == b.identifier), None)
-            if row is None or b.in_flight:
+            seen = self._resident_seen.get(b.name)
+            if row is None:
+                # A model we saw is gone, and it was not our doing (our own
+                # unload logs an idle_stop below). Record the fact; the cause --
+                # LM Studio's TTL, or someone's GUI click -- is not visible from
+                # here, so the event does not claim one.
+                if seen:
+                    self.log.write({"ts": now, "event": "sleep", "backend": b.name,
+                                    "model": seen[0], "reason": "evicted",
+                                    "resident_for_s": round(now - seen[1], 1)})
+                    self._resident_seen.pop(b.name, None)
+                continue
+            model = str(row.get("modelKey") or "")
+            if seen and seen[0] != model:
+                # Replaced under us: the load was logged as `resident`, this is
+                # the other half -- the moment the previous model left.
+                self.log.write({"ts": now, "event": "sleep", "backend": b.name,
+                                "model": seen[0], "reason": "switch",
+                                "resident_for_s": round(now - seen[1], 1)})
+                seen = None
+            if seen is None:
+                self._resident_seen[b.name] = (model, now)
+            if b.in_flight:
                 continue
             if b.idle_timeout_s <= 0:
                 continue       # explicitly never sleep
@@ -696,6 +722,9 @@ class Wrap:
             self.log.write({"ts": now, "event": "idle_stop", "backend": b.name,
                             "reason": "reaper", "model": row.get("modelKey"),
                             "outcome": outcome, "idle_for_s": round(age, 1)})
+            # Ours: the idle_stop above is the record, and no `sleep` should
+            # follow it on the next tick.
+            self._resident_seen.pop(b.name, None)
         self._reap_rest_server(now, backends, driver, rows)
 
     def _reap_rest_server(self, now: float, backends: list[Backend],

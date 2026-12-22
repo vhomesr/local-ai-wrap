@@ -224,7 +224,12 @@ class LmsClient:
                 "read-only (docs/LMSTUDIO.md phase 1)")
         cmd = [*self.argv, *subcommand, *flags, "--json"]
         try:
+            # UTF-8 explicitly: `lms` writes it, while Python's default here is
+            # the ANSI codepage -- a box-drawing byte in a status line would
+            # otherwise die in a reader thread (observed on Windows) and model
+            # names with accents would arrive mangled.
             proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace",
                                   timeout=self.rt.timeout_s)
         except FileNotFoundError:
             raise LmsError(f"lms binary not found: {self.argv[0]} "
@@ -414,7 +419,8 @@ class LmStudioDriver:
         # text is kept only for the error message.
         limit = self.rt.timeout_s if timeout_s is None else float(timeout_s)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=limit)
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=limit)
         except FileNotFoundError:
             raise LmsError(f"lms binary not found: {self.argv[0]} "
                            "(set runtime.lmstudio.bin)") from None
@@ -903,6 +909,13 @@ def runtime_view(cfg: Config, obs: Observation | None,
                    "auto_start_on_launch": obs.settings.get("autoStartOnLaunch")},
         "engine": obs.engines,
         "loaded_count": len(obs.loaded),
+        "resident": [{"modelKey": r.get("modelKey"),
+                      "identifier": r.get("identifier"),
+                      "ttlMs": r.get("ttlMs"), "status": r.get("status"),
+                      "contextLength": r.get("contextLength"),
+                      "queued": r.get("queued"),
+                      "idle_for_s": age_s(r.get("lastUsedTime"))}
+                     for r in obs.loaded if r.get("identifier") in ours],
         "unmanaged_loaded": foreign,
         "lmstudio_may_reload": obs.cli_prefs.get("lastLoadedModels") or [],
         "errors": obs.errors,
