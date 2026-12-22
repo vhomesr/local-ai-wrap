@@ -35,9 +35,16 @@ heavy inference services run only while in demand.
   Fields that a backend does not report are null, never invented.
 - **Management API under `/wrap/`.** `GET /wrap/state`,
   `GET /wrap/health`, `POST /wrap/services/<name>/start|stop|restart`.
-  Optional bearer `admin_token` in config; when set, management routes
-  require it. Inference routes are unauthenticated by default (LAN
-  service assumption, same as the backends themselves).
+  Authentication is a global switch (`admin_auth`, default false) kept
+  separate from the secret (`admin_token`). Rationale: this fronts LAN
+  services that are themselves unauthenticated, so a shared bearer token
+  buys marginal protection while forcing secret distribution on every
+  client and operator -- the cost is real, the gain is not. So the default
+  is no auth at all. Enforcement is active only when both keys are set, and
+  config fails closed on `admin_auth = true` with a missing or blank token
+  rather than leaving `/wrap/*` silently open. When on, every `/wrap/`
+  route (health included) requires `Authorization: Bearer`; inference
+  routes are never authenticated -- the wrapper is not an authn/z boundary.
 - **Wrapper as a Windows service.** `python -m local_ai_wrap install`
   registers it via `sc.exe` running the same interpreter; the service
   entry uses pywin32 if installed, otherwise install prints the exact

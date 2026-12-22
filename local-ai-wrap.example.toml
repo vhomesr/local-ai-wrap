@@ -2,7 +2,12 @@
 listen_host = "0.0.0.0"
 listen_port = 8090
 log_path = "local-ai-wrap.jsonl"
-# admin_token = "change-me"   # when set, /wrap/* requires Bearer token
+# Management API auth is opt-in. On a trusted LAN a shared secret buys little,
+# and distributing it is the annoying part -- so it ships disabled. Set
+# admin_auth = true only together with admin_token; check-config rejects the
+# combination that would silently leave /wrap/* open.
+admin_auth = false
+# admin_token = "change-me"        # required when admin_auth = true
 
 [[backends]]
 name = "polystrata"

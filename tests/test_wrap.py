@@ -1,5 +1,6 @@
 import http.client
 import json
+import socket
 import sys
 import threading
 import time
@@ -8,8 +9,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from local_ai_wrap.app import (Backend, Config, ConfigError, Wrap,
-                               extract_metrics, load_config, make_handler)
+from local_ai_wrap.app import (
+    Backend,
+    Config,
+    ConfigError,
+    Wrap,
+    backend_healthy,
+    backend_state,
+    ensure_started,
+    extract_metrics,
+    load_config,
+    make_handler,
+    stop_backend,
+)
 
 
 def fake_backend_server(port_holder):
@@ -108,3 +120,197 @@ def test_proxy_and_management(tmp_path):
     assert req["status"] == 200 and req["pp_tok_s"] == 500.0
     assert req["tg_tok_s"] == 50.0 and req["draft_acceptance"] == 0.8
     assert req["prompt_tokens"] == 10 and "memory" in req
+
+
+# --- management API authentication (opt-in) ---------------------------------
+
+def _stub_script(port: int) -> str:
+    """Source for a throwaway backend that answers GET /health with 200."""
+    return "\n".join([
+        "import sys",
+        "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
+        "class H(BaseHTTPRequestHandler):",
+        "    def log_message(self, *a): pass",
+        "    def do_GET(self):",
+        "        b = b'{\"status\":\"ok\"}'",
+        "        self.send_response(200)",
+        "        self.send_header('Content-Length', str(len(b)))",
+        "        self.end_headers()",
+        "        self.wfile.write(b)",
+        "class S(ThreadingHTTPServer):",
+        "    def handle_error(self, request, client_address): pass",
+        "S(('127.0.0.1', int(sys.argv[1])), H).serve_forever()",
+    ])
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def serve(wrap):
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(wrap))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
+
+
+def status(conn, method, path, headers=None):
+    """Issue a request on a keep-alive connection and return its status.
+
+    The body must be drained or the next request on this connection raises
+    http.client.ResponseNotReady.
+    """
+    conn.request(method, path, headers=headers or {})
+    resp = conn.getresponse()
+    resp.read()
+    return resp.status
+
+
+def _backend_on(ports):
+    return Backend(name="fake", base_url=f"http://127.0.0.1:{ports[0]}",
+                   command=[sys.executable, "-c", "pass"], default=True,
+                   models=["m1"])
+
+
+def test_admin_auth_is_opt_in(tmp_path):
+    p = tmp_path / "c.toml"
+    base = '[[backends]]\nname="a"\nbase_url="http://127.0.0.1:1"\nservice_name="S"\n'
+    # a token alone must NOT lock the management API: auth is the switch
+    p.write_text('admin_token = "s3cr3t"\n' + base)
+    cfg = load_config(p)
+    assert cfg.admin_auth is False and cfg.admin_required is False
+    # enabling without a secret fails closed instead of silently opening
+    p.write_text("admin_auth = true\n" + base)
+    try:
+        load_config(p)
+        assert False, "expected ConfigError"
+    except ConfigError as e:
+        assert "admin_token" in str(e)
+    p.write_text('admin_auth = true\nadmin_token = "s3cr3t"\n' + base)
+    assert load_config(p).admin_required is True
+    # blank secret counts as missing
+    p.write_text('admin_auth = true\nadmin_token = "   "\n' + base)
+    try:
+        load_config(p)
+        assert False, "expected ConfigError"
+    except ConfigError as e:
+        assert "admin_token" in str(e)
+
+
+def test_management_open_when_admin_auth_off(tmp_path):
+    ports = []
+    fake = fake_backend_server(ports)
+    cfg = Config(listen_port=0, log_path=str(tmp_path / "log.jsonl"),
+                 backends=[_backend_on(ports)], admin_token="s3cr3t")
+    srv, port = serve(Wrap(cfg))
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        assert status(conn, "GET", "/wrap/state") == 200
+        assert status(conn, "POST", "/wrap/services/fake/stop") == 200
+    finally:
+        srv.shutdown(); fake.shutdown()
+
+
+def test_management_auth_enforced(tmp_path):
+    ports = []
+    fake = fake_backend_server(ports)
+    cfg = Config(listen_port=0, log_path=str(tmp_path / "log.jsonl"),
+                 backends=[_backend_on(ports)], admin_auth=True,
+                 admin_token="s3cr3t")
+    srv, port = serve(Wrap(cfg))
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        assert status(conn, "GET", "/wrap/state") == 401
+        assert status(conn, "GET", "/wrap/state",
+                      {"Authorization": "Bearer wrong"}) == 401
+        assert status(conn, "GET", "/wrap/state",
+                      {"Authorization": "Bearer s3cr3t"}) == 200
+        # the guard runs before the action: an unauthenticated stop is refused
+        assert status(conn, "POST", "/wrap/services/fake/stop") == 401
+        assert status(conn, "POST", "/wrap/services/fake/stop",
+                      {"Authorization": "Bearer s3cr3t"}) == 200
+        # every /wrap/* route is gated, including health
+        assert status(conn, "GET", "/wrap/health") == 401
+    finally:
+        srv.shutdown(); fake.shutdown()
+
+
+# --- demand-driven lifecycle --------------------------------------------------
+
+def test_demand_start_and_stop_command_backend(tmp_path):
+    port = free_port()
+    b = Backend(name="stub", base_url=f"http://127.0.0.1:{port}",
+                command=[sys.executable, "-c", _stub_script(port), str(port)],
+                idle_timeout_s=0, start_timeout_s=20)
+    try:
+        assert backend_healthy(b) is False
+        ensure_started(b)
+        assert b.started_by_us is True and b.process is not None
+        assert backend_healthy(b) is True
+        assert ensure_started(b) is None          # already up: no second spawn
+        proc = b.process
+        stop_backend(b)
+        assert b.process is None and b.started_by_us is False
+        assert proc.poll() is not None             # child actually reaped
+        assert backend_healthy(b) is False
+    finally:
+        stop_backend(b)
+
+
+def test_ensure_started_timeout_names_the_reason(tmp_path):
+    port = free_port()
+    b = Backend(name="slow", base_url=f"http://127.0.0.1:{port}",
+                command=[sys.executable, "-c", "import time; time.sleep(60)"],
+                start_timeout_s=0.5)
+    try:
+        try:
+            ensure_started(b)
+            assert False, "expected RuntimeError"
+        except RuntimeError as e:
+            assert "not ok within" in str(e) and "slow" in str(e)
+        assert b.last_error and "health" in b.last_error
+    finally:
+        stop_backend(b)
+
+
+def test_backend_state_reports_command_backend(tmp_path):
+    port = free_port()
+    b = Backend(name="stub", base_url=f"http://127.0.0.1:{port}",
+                command=[sys.executable, "-c", _stub_script(port), str(port)],
+                idle_timeout_s=0, start_timeout_s=20)
+    try:
+        ensure_started(b)
+        st = backend_state(b)
+        assert st["name"] == "stub" and st["service_name"] is None
+        assert st["service_state"] == "running" and st["healthy"] is True
+        assert st["idle_timeout_s"] == 0 and st["models"] == []
+    finally:
+        stop_backend(b)
+        assert backend_state(b)["service_state"] == "stopped"
+
+
+def test_reaper_stops_idle_backend_and_logs(tmp_path):
+    port = free_port()
+    b = Backend(name="stub", base_url=f"http://127.0.0.1:{port}",
+                command=[sys.executable, "-c", _stub_script(port), str(port)],
+                idle_timeout_s=1, start_timeout_s=20)
+    log = tmp_path / "log.jsonl"
+    cfg = Config(listen_port=0, log_path=str(log), backends=[b])
+    wrap = Wrap(cfg, reaper_interval_s=0.05)
+    try:
+        ensure_started(b)
+        b.last_activity = time.time() - 3600       # idle for an hour
+        threading.Thread(target=wrap.reaper, daemon=True).start()
+        deadline = time.time() + 10
+        while time.time() < deadline and b.process is not None:
+            time.sleep(0.05)
+        assert b.process is None, "reaper did not stop the idle backend"
+    finally:
+        wrap.stop_reaper()
+        stop_backend(b)
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert any(e.get("event") == "idle_stop" and e.get("backend") == "stub"
+               for e in events), events

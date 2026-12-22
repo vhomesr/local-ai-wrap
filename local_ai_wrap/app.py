@@ -56,8 +56,18 @@ class Config:
     listen_host: str = "0.0.0.0"
     listen_port: int = 8090
     log_path: str = "local-ai-wrap.jsonl"
+    admin_auth: bool = False
     admin_token: str | None = None
     backends: list[Backend] = field(default_factory=list)
+
+    @property
+    def admin_required(self) -> bool:
+        """Management auth is opt-in (admin_auth) and needs a token to mean anything.
+
+        Off by default: on a trusted LAN a shared secret is marginal gain, and
+        distributing it is the hard part. Flip admin_auth = true to enforce.
+        """
+        return bool(self.admin_auth and self.admin_token)
 
     def backend_for_model(self, model: str | None) -> Backend:
         if model:
@@ -75,7 +85,8 @@ class Config:
 
 _BACKEND_KEYS = {"name", "base_url", "service_name", "command", "health_path",
                  "idle_timeout_s", "start_timeout_s", "models", "default"}
-_TOP_KEYS = {"listen_host", "listen_port", "log_path", "admin_token", "backends"}
+_TOP_KEYS = {"listen_host", "listen_port", "log_path", "admin_auth",
+             "admin_token", "backends"}
 
 
 def load_config(path: str | Path) -> Config:
@@ -87,8 +98,11 @@ def load_config(path: str | Path) -> Config:
         listen_host=raw.get("listen_host", "0.0.0.0"),
         listen_port=int(raw.get("listen_port", 8090)),
         log_path=raw.get("log_path", "local-ai-wrap.jsonl"),
-        admin_token=raw.get("admin_token"),
+        admin_auth=bool(raw.get("admin_auth", False)),
+        admin_token=(raw.get("admin_token") or "").strip() or None,
     )
+    if cfg.admin_auth and not cfg.admin_token:
+        raise ConfigError("admin_auth = true requires a non-empty admin_token")
     entries = raw.get("backends") or []
     if not entries:
         raise ConfigError("config must define at least one [[backends]] entry")
@@ -300,14 +314,15 @@ def extract_metrics(payload: bytes) -> dict:
 # --- HTTP server -----------------------------------------------------------
 
 class Wrap:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, reaper_interval_s: float = 10.0):
         self.cfg = cfg
         self.log = MetricsLog(cfg.log_path)
         self.started_at = time.time()
+        self.reaper_interval_s = reaper_interval_s
         self._reaper_stop = threading.Event()
 
     def reaper(self):
-        while not self._reaper_stop.wait(10):
+        while not self._reaper_stop.wait(self.reaper_interval_s):
             now = time.time()
             for b in self.cfg.backends:
                 if (b.idle_timeout_s > 0 and b.in_flight == 0
@@ -318,6 +333,9 @@ class Wrap:
                     self.log.write({"ts": now, "event": "idle_stop",
                                     "backend": b.name})
 
+    def stop_reaper(self):
+        self._reaper_stop.set()
+
     def serve(self):
         threading.Thread(target=self.reaper, daemon=True).start()
         server = ThreadingHTTPServer(
@@ -327,7 +345,7 @@ class Wrap:
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            self._reaper_stop.set()
+            self.stop_reaper()
 
 
 def make_handler(wrap: Wrap):
@@ -353,7 +371,7 @@ def make_handler(wrap: Wrap):
             return self.rfile.read(n) if n else b""
 
         def _admin_ok(self) -> bool:
-            if not cfg.admin_token:
+            if not cfg.admin_required:
                 return True
             return self.headers.get("Authorization") == f"Bearer {cfg.admin_token}"
 
@@ -473,10 +491,19 @@ def make_handler(wrap: Wrap):
                 record["memory"] = memory_pressure()
                 wrap.log.write(record)
 
-        do_GET = lambda s: s._dispatch("GET")
-        do_POST = lambda s: s._dispatch("POST")
-        do_PUT = lambda s: s._dispatch("PUT")
-        do_DELETE = lambda s: s._dispatch("DELETE")
-        do_PATCH = lambda s: s._dispatch("PATCH")
+        def do_GET(self):
+            self._dispatch("GET")
+
+        def do_POST(self):
+            self._dispatch("POST")
+
+        def do_PUT(self):
+            self._dispatch("PUT")
+
+        def do_DELETE(self):
+            self._dispatch("DELETE")
+
+        def do_PATCH(self):
+            self._dispatch("PATCH")
 
     return Handler

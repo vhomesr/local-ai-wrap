@@ -1,0 +1,43 @@
+[project]
+name = "local-ai-wrap"
+version = "0.1.0"
+description = "Demand-driven passthrough for local inference services: starts backends on demand, proxies transparently, stops them when idle, logs metrics as JSONL"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "vhomesr" }]
+# Runtime is stdlib only on purpose (see docs/DESIGN.md). pywin32 is an
+# optional extra needed only for `install` to speak the SCM protocol.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+service = ["pywin32>=306"]
+
+[project.scripts]
+local-ai-wrap = "local_ai_wrap.__main__:console_main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["local_ai_wrap"]
+
+[tool.uv]
+# Dev loop is `uv run --with pytest python -m pytest`; do not build/install the
+# project on every run. Use `pip install .` (or pipx) for the console script.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+# Established idioms in this codebase: related state updates share a line in
+# app.py (`b.in_flight += 1; b.requests += 1`), and tests assert with
+# `assert False, "expected ..."`. Keep those; flag everything else.
+ignore = ["E702", "E741", "B011"]

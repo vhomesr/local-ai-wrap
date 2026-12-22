@@ -21,8 +21,10 @@ def main(argv=None) -> int:
 
     if args.command == "check-config":
         cfg = load_config(config_path)
+        auth = "enforced" if cfg.admin_required else "off"
         print(f"ok: {len(cfg.backends)} backend(s) "
-              f"{[b.name for b in cfg.backends]} listen {cfg.listen_host}:{cfg.listen_port}")
+              f"{[b.name for b in cfg.backends]} listen {cfg.listen_host}:{cfg.listen_port} "
+              f"admin auth {auth}")
         return 0
 
     if args.command == "serve":
@@ -73,9 +75,14 @@ def main(argv=None) -> int:
     return 1
 
 
-if __name__ == "__main__":
+def console_main() -> None:
+    """Entry point for the console script and `python -m local_ai_wrap`."""
     try:
         raise SystemExit(main())
     except ConfigError as e:
         print(f"config error: {e}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(2) from None
+
+
+if __name__ == "__main__":
+    console_main()
