@@ -1,5 +1,8 @@
 # local-ai-wrap design
 
+The detailed consumer discovery contract and implementation handover is in
+[DISCOVERY_PROXY.md](DISCOVERY_PROXY.md).
+
 Thin front-end/passthrough in front of local inference services
 (PolyStrata, Strata, llama.cpp, ...). One always-on lightweight service;
 heavy inference services run only while in demand.

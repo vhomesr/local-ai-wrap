@@ -7,6 +7,7 @@ timeout, and JSONL-logs every request with pp/tg/acceptance/memory pressure
 when the backend reports them.
 
 Python 3.11+ stdlib only. Design decisions: [docs/DESIGN.md](docs/DESIGN.md).
+Discovery-proxy handover: [docs/DISCOVERY_PROXY.md](docs/DISCOVERY_PROXY.md).
 
 ## Quick start (Windows)
 

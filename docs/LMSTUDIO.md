@@ -172,7 +172,9 @@ JIT list of models reachable through the proxy. Backend model metadata should
 remain backend-sourced; this layer namespaces and aggregates, rather than
 maintaining a second persistent model registry. This consumer discovery adapter
 is not implemented yet: today `GET /v1/models` is still passed through to the
-selected backend. Inference requests remain transparent passthrough.
+selected backend. Inference requests remain transparent passthrough. The full
+developer contract and acceptance tests are in
+[DISCOVERY_PROXY.md](DISCOVERY_PROXY.md).
 
 The `/wrap/models` readout is operator-facing and separate from that consumer
 list. It may show catalog-only entries and admission diagnostics; it does not
