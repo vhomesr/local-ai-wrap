@@ -69,6 +69,17 @@ class Config:
         """
         return bool(self.admin_auth and self.admin_token)
 
+    def warnings(self) -> list[str]:
+        out = []
+        if not self.admin_required and self.listen_host not in (
+                "127.0.0.1", "::1", "localhost"):
+            out.append(
+                f"management API /wrap/* is unauthenticated on "
+                f"{self.listen_host}:{self.listen_port}: anyone who can reach "
+                f"it can start/stop backends. Set admin_auth = true with an "
+                f"admin_token, or bind listen_host to loopback.")
+        return out
+
     def backend_for_model(self, model: str | None) -> Backend:
         if model:
             for b in self.backends:
@@ -103,6 +114,11 @@ def load_config(path: str | Path) -> Config:
     )
     if cfg.admin_auth and not cfg.admin_token:
         raise ConfigError("admin_auth = true requires a non-empty admin_token")
+    if cfg.admin_token and not cfg.admin_auth:
+        raise ConfigError(
+            "admin_token is set but admin_auth = false: the token would be "
+            "ignored and /wrap/* left open. Set admin_auth = true to enforce "
+            "it, or remove admin_token.")
     entries = raw.get("backends") or []
     if not entries:
         raise ConfigError("config must define at least one [[backends]] entry")
@@ -342,6 +358,8 @@ class Wrap:
             (self.cfg.listen_host, self.cfg.listen_port), make_handler(self))
         print(f"local-ai-wrap listening on {self.cfg.listen_host}:{self.cfg.listen_port} "
               f"backends={[b.name for b in self.cfg.backends]}", flush=True)
+        for w in self.cfg.warnings():
+            print(f"WARNING: {w}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

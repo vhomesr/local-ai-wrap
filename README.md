@@ -6,8 +6,7 @@ requests transparently (streaming included), stops the service after an
 idle timeout, and JSONL-logs every request with pp/tg/acceptance/memory
 pressure when the backend reports them.
 
-Python 3.11+ stdlib only. Design decisions: [docs/DESIGN.md](docs/DESIGN.md);
-managed LM Studio backends: [docs/LMSTUDIO.md](docs/LMSTUDIO.md).
+Python 3.11+ stdlib only. Design decisions: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start (Windows)
 
@@ -31,47 +30,6 @@ python -m local_ai_wrap install
 python -m local_ai_wrap uninstall
 ```
 
-## Backends
-
-Two kinds, both pure config: `service_name` (a Windows service, started and
-stopped with `sc.exe`) or `command` (an argv list the wrapper spawns and
-terminates). The example config fronts the two engines on this machine --
-services `PolyStrata` and `Strata` on `:8080`/`:8081`.
-
-Route custom-architecture GGUFs (`strata-ple`, `qwen4exp`, `dflash`) by model
-name to the engine that knows them. Stock llama.cpp builds have no idea those
-architectures exist -- an LM Studio engine pack fails at load on them rather
-than degrading -- so `default = true` must not be able to reach them.
-
-A llama.cpp build that ships a standalone server makes a good `command`
-backend; LM Studio's engine packs each contain one:
-
-```toml
-[[backends]]
-name = "lmstudio-llamacpp"
-command = [
-  "C:\\Users\\me\\.lmstudio\\extensions\\backends\\llama.cpp-win-x86_64-nvidia-cuda12-avx2-2.89.0\\llama-server.exe",
-  "--model", "C:\\Software\\LMStudio\\...\\model.gguf",
-  "--port", "8082",
-]
-base_url = "http://127.0.0.1:8082"
-health_path = "/health"
-idle_timeout_s = 900
-models = ["qwen3-vl-8b-instruct"]
-```
-
-Spell out the version directory. LM Studio installs, updates and deletes
-those packs by itself and re-picks its selected engine, so a "latest" or
-globbed path is drift the wrapper cannot observe. `llama-server.exe` in a
-pack is a thin launcher sitting next to `llama-server-impl.dll` and the ggml
-DLLs: keep the directory whole and never edit files inside a pack.
-
-That recipe makes llama.cpp the wrapper's process. The alternative -- letting
-LM Studio keep its own daemon, engine and models while the wrapper still owns
-which model is resident and when it sleeps -- needs a driver that reconciles
-desired state over `lms` instead of spawning anything. It is designed but not
-implemented: [docs/LMSTUDIO.md](docs/LMSTUDIO.md).
-
 ## Management API
 
 ```text
@@ -89,8 +47,10 @@ admin_auth = true
 admin_token = "..."        # /wrap/* then requires Authorization: Bearer <token>
 ```
 
-`check-config` refuses `admin_auth = true` without a non-empty `admin_token`,
-so the API can never be left nominally protected but actually open. When on,
+`check-config` refuses either half alone (`admin_auth = true` without a
+non-empty `admin_token`, or a token with `admin_auth = false`), so the API
+can never be left nominally protected but actually open. Serving with auth
+off on a non-loopback address prints a startup warning. When on,
 every `/wrap/` route including health requires the header; inference routes
 stay open either way (the backends themselves are unauthenticated).
 

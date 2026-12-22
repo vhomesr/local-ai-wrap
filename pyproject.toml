@@ -11,7 +11,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
-service = ["pywin32>=306"]
+service = ["pywin32>=306; sys_platform == 'win32'"]
 
 [project.scripts]
 local-ai-wrap = "local_ai_wrap.__main__:console_main"
@@ -23,9 +23,13 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools]
 packages = ["local_ai_wrap"]
 
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+
 [tool.uv]
-# Dev loop is `uv run --with pytest python -m pytest`; do not build/install the
-# project on every run. Use `pip install .` (or pipx) for the console script.
+# Dev loop is `uv run --locked --group dev ...` against uv.lock; do not
+# build/install the project on every run. Use `pip install .` (or pipx)
+# for the console script.
 package = false
 
 [tool.pytest.ini_options]

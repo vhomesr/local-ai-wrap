@@ -2,9 +2,7 @@
 
 Thin front-end/passthrough in front of local inference services
 (PolyStrata, Strata, llama.cpp, ...). One always-on lightweight service;
-heavy inference services run only while in demand. Process-owning backends
-are described here; backends whose lifecycle belongs to another supervisor
-(LM Studio) get their own model in [LMSTUDIO.md](LMSTUDIO.md).
+heavy inference services run only while in demand.
 
 ## Decisions (decided, not settings)
 
@@ -24,19 +22,6 @@ are described here; backends whose lifecycle belongs to another supervisor
   `models` lists model names routed to it; `default = true` catches
   unknown/absent model fields. Route prefix `/b/<name>/...` forces a
   backend regardless of model.
-- **The backend owns its own binaries, so `command` paths are pinned.**
-  Inference engines increasingly manage themselves: LM Studio downloads,
-  updates and deletes llama.cpp engine packs and re-selects its engine
-  without asking anyone. The wrapper therefore never resolves a backend
-  executable at run time -- a `command` entry names one exact path, version
-  directory included, so the thing being started is always the thing that
-  was reviewed. Nothing is symlinked, globbed or "latest"-ed.
-- **Architecture support is a routing constraint, not a fallback.** A GGUF
-  whose architecture a given build doesn't implement (custom MoE/expert
-  layouts, draft-sidecar archs) fails to load there outright; there is no
-  partial success to recover from. Such models are listed explicitly under
-  `models` on the backend that implements them, and a `default = true`
-  backend must not be able to receive them.
 - **Passthrough is transparent.** Method, path, query, headers (minus
   hop-by-hop), body forwarded as-is; status/headers/body streamed back.
   The wrapper never rewrites inference payloads. It only *reads* the
@@ -56,14 +41,13 @@ are described here; backends whose lifecycle belongs to another supervisor
   buys marginal protection while forcing secret distribution on every
   client and operator -- the cost is real, the gain is not. So the default
   is no auth at all. Enforcement is active only when both keys are set, and
-  config fails closed on `admin_auth = true` with a missing or blank token
-  rather than leaving `/wrap/*` silently open. When on, every `/wrap/`
+  config fails closed on either half alone -- `admin_auth = true` with a
+  missing/blank token, or a token with `admin_auth = false` (which would
+  be ignored while looking protected) -- rather than leaving `/wrap/*`
+  silently open. Serving with auth off on a non-loopback bind prints a
+  startup warning, and `check-config` reports it too. When on, every `/wrap/`
   route (health included) requires `Authorization: Bearer`; inference
   routes are never authenticated -- the wrapper is not an authn/z boundary.
-  The neighbouring tools split their planes the same way: LM Studio's REST
-  server is unauthenticated on `127.0.0.1`, while its control plane is a
-  separate localhost port carrying a token that lives in a state file.
-  Protection is attached to control, never to inference.
 - **Wrapper as a Windows service.** `python -m local_ai_wrap install`
   registers it via `sc.exe` running the same interpreter; the service
   entry uses pywin32 if installed, otherwise install prints the exact

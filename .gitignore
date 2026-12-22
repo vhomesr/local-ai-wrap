@@ -3,3 +3,4 @@ __pycache__/
 local-ai-wrap.toml
 *.jsonl
 .pytest_cache/
+.venv/

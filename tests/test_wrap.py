@@ -178,10 +178,20 @@ def _backend_on(ports):
 def test_admin_auth_is_opt_in(tmp_path):
     p = tmp_path / "c.toml"
     base = '[[backends]]\nname="a"\nbase_url="http://127.0.0.1:1"\nservice_name="S"\n'
-    # a token alone must NOT lock the management API: auth is the switch
+    # a token alone is a config error: it would be ignored and /wrap/* left
+    # open while looking protected -- fail closed instead
     p.write_text('admin_token = "s3cr3t"\n' + base)
+    try:
+        load_config(p)
+        assert False, "expected ConfigError"
+    except ConfigError as e:
+        assert "admin_auth" in str(e)
+    p.write_text(base)
     cfg = load_config(p)
     assert cfg.admin_auth is False and cfg.admin_required is False
+    assert cfg.warnings()  # open management on 0.0.0.0 warns
+    p.write_text('listen_host = "127.0.0.1"\n' + base)
+    assert load_config(p).warnings() == []
     # enabling without a secret fails closed instead of silently opening
     p.write_text("admin_auth = true\n" + base)
     try:
@@ -204,7 +214,7 @@ def test_management_open_when_admin_auth_off(tmp_path):
     ports = []
     fake = fake_backend_server(ports)
     cfg = Config(listen_port=0, log_path=str(tmp_path / "log.jsonl"),
-                 backends=[_backend_on(ports)], admin_token="s3cr3t")
+                 backends=[_backend_on(ports)])
     srv, port = serve(Wrap(cfg))
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)

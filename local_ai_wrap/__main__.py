@@ -25,6 +25,8 @@ def main(argv=None) -> int:
         print(f"ok: {len(cfg.backends)} backend(s) "
               f"{[b.name for b in cfg.backends]} listen {cfg.listen_host}:{cfg.listen_port} "
               f"admin auth {auth}")
+        for w in cfg.warnings():
+            print(f"warning: {w}")
         return 0
 
     if args.command == "serve":
