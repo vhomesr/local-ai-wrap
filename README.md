@@ -8,6 +8,8 @@ when the backend reports them.
 
 Python 3.11+ stdlib only. Design decisions: [docs/DESIGN.md](docs/DESIGN.md).
 Consumer discovery contract: [docs/DISCOVERY_PROXY.md](docs/DISCOVERY_PROXY.md).
+Standalone llama.cpp deployment plan and acceptance gates:
+[docs/LLAMACPP.md](docs/LLAMACPP.md).
 
 ## Quick start (Windows)
 
@@ -43,8 +45,27 @@ GET  /wrap/health
 GET  /wrap/state                          backends, in-flight, idle, memory
 GET  /wrap/models                         every model, whichever backend owns it
 GET  /wrap/runtime                        LM Studio supervisor, engine, server
+POST /wrap/discover                       seed live catalogs sequentially
+POST /wrap/discover?backend=lmstudio      seed one backend
 POST /wrap/services/<name>/start|stop|restart
 ```
+
+`POST /wrap/discover` deliberately starts each configured backend as needed,
+reads its catalog, and stops only the service, server or process it started. It never
+explicitly loads a model for discovery, but a command backend can load its model
+on process startup. Do not cold-seed a single-model llama.cpp server; enumerate it
+while it is already running. A conflict, failed probe, disabled persistence, or
+failed cleanup is reported with HTTP 503 and per-backend results; it does not
+silently continue after failed cleanup. LM Studio's supervisor must already be
+running, and its configured server ownership is respected.
+The optional `backend` query parameter seeds only that configured backend;
+existing catalog entries for other backends are retained.
+
+The wrapper refuses to start a configured backend while another configured
+engine is running, or an LM Studio model is resident. It also refuses to
+switch LM Studio models while a request is in flight. This coordination applies
+within one wrapper process; it cannot prevent independent processes or
+unconfigured backends from starting.
 
 `/wrap/models` merges the wrapper's routing table with LM Studio's catalog
 (`catalog_source = "api" | "cli" | "auto"`), so a model that is downloaded but
@@ -72,15 +93,12 @@ source for both, so the readout and the consumer list cannot disagree about what
 the store holds. Inference requests remain transparent passthrough apart from
 that one model-ID translation.
 
-**Known limit, and the next iteration.** That cache lives in the process, so a
-wrapper restart forgets what the backends last said: the first `GET /v1/models`
-after boot probes every backend again, and one that is stopped contributes only
-its declared `models` rows (labelled `configured`) rather than the catalog it
-really had. The fix is to write each successful enumeration to disk and reload it
-at startup marked `stale` -- a cache, explicitly not a registry: its rows yield
-to any backend that answers and never satisfy `refresh=1`. Specified in
-[docs/DISCOVERY_PROXY.md](docs/DISCOVERY_PROXY.md#persistent-last-good-catalog),
-not implemented yet.
+Successful live enumerations are persisted in a last-good discovery cache and
+reloaded at startup marked `stale`. Stale entries remain until replaced by a live
+answer and never satisfy `refresh=1`. Configure
+it with `[discovery].cache_persist` and `[discovery].cache_path`; persistence is
+on by default and the default path is beside `log_path`. Details and invariants
+are in [docs/DISCOVERY_PROXY.md](docs/DISCOVERY_PROXY.md#persistent-last-good-catalog).
 `/wrap/runtime` reports what LM Studio says about itself -- supervisor mode and
 version, the selected engine pack versus the policy, the REST server's port,
 whether this process started it, which model is resident and for how long, and
@@ -89,9 +107,9 @@ same `admin_auth` switch as the rest of `/wrap/`, and neither can change
 anything: discovery is cached per `snapshot_ttl_s`, not repeated per request.
 An `lmstudio` backend is served on demand: JIT stays off, and the first matching
 request asks `lms` to load the configured model with a TTL. LM Studio unloads it
-after inactivity; the wrapper's reaper is a backstop. A different request unloads
-the old model before loading the new one, but that switch does not yet drain an
-in-flight generation. There is no manual unload management endpoint; operators
+after inactivity; the wrapper's reaper is a backstop. A different request is
+refused while a generation is in flight; otherwise it unloads the old model
+before loading the new one. There is no manual unload management endpoint; operators
 can use `lms unload <identifier>`. The wrapper stops the REST server only if it
 started it. Details and caveats are in [docs/LMSTUDIO.md](docs/LMSTUDIO.md).
 

@@ -48,18 +48,15 @@ authority: discovery reuses the same cached observation rather than adding a
 third path. The config syntax the open items below asked for is recorded in
 [Config schema as implemented](#config-schema-as-implemented).
 
-### Not yet true, and the point of the next iteration
+### Persistent behavior
 
-The cache described above is **in-process**. It prevents a polling storm while
-the wrapper runs, and it is worthless across a restart: the wrapper comes back
-with no memory of what the backends said, re-probes every one of them, and if
-they are stopped the consumer list degrades to whatever `models = [...]` happens
-to declare. That is the wrong trade, because these engines are the expensive
-things on the box -- a probe that tempts an engine awake to answer a *list*
-request costs gigabytes and minutes, and buys the client nothing a cached answer
-could not have.
+The short-lived cache prevents polling storms while the wrapper runs. Successful
+live enumerations are also persisted in a last-good snapshot, so a
+restart can answer from stale rows without waking a backend. The snapshot is not
+a registry: stale rows never satisfy `refresh=1`, never override a live answer,
+and never merge with a live catalog.
 
-Two requirements follow, and they are the reason this section exists:
+The persistent behavior follows these rules:
 
 1. **Enumerating must never be the reason an engine starts.** Today the default
    already says no (`discovery_start_backend = false`), but it is an opt-in
@@ -322,11 +319,11 @@ minutes to cold start, and an idle reaper that stops them again minutes later. A
 listing that wakes one converts a free answer into a memory incident, and a
 client polling every 30 seconds converts that into a thrash.
 
-So the invariant is absolute, not a default to be reconsidered:
+By default, listing does not start engines:
 
 - no managed backend is started, and no LM Studio model is loaded, to answer a
-  model list -- with or without `?refresh=1`, cold start or warm, whatever the
-  configured mode;
+  model list, including `?refresh=1`, unless the managed backend's explicit
+  `discovery_start_backend` opt-in is enabled;
 - `discovery_start_backend` remains opt-in per backend and defaults to false,
   but it exists for the operator who genuinely wants "a catalog is worth a cold
   start", not as a convenience for the implementation; the persistent cache
@@ -337,8 +334,8 @@ So the invariant is absolute, not a default to be reconsidered:
 - what a listing may do is read memory, read the persisted last-good catalog,
   and issue a GET to something that is already up.
 
-The verifiable form of this, which is what the tests must assert rather than
-imply: with every backend stopped and a persisted catalog on disk,
+The verifiable default, which tests must assert rather than imply: with every
+backend stopped, start opt-ins disabled, and a persisted catalog on disk,
 `GET /v1/models` returns that catalog and **no** service start, process spawn or
 `lms` load/server command is issued -- `started_for_discovery = false` on every
 row of `/wrap/models`, and an empty start-command list on the stubs.
@@ -360,16 +357,15 @@ heard or the failure.
 
 Reconciling this with the non-goal below ("no durable wrapper-owned model
 registry"): that non-goal forbids a durable store whose rows *are* the identity
-and metadata of the fleet. A cache whose rows are marked `stale`, expire into
-irrelevance, and yield to any backend that answers is the opposite of that -- it
+and metadata of the fleet. A cache whose rows are marked `stale` and yield to
+any backend that answers is the opposite of that -- it
 is the mechanism that keeps the wrapper from needing the backends at all.
+Stale rows have no maximum age and remain available until replaced by a live answer.
 
-**Required contents, per backend.** Enough to rebuild the row exactly as it was
-discovered -- native ID, namespace, public ID, the source and endpoint that
-produced it, untouched backend metadata -- plus when it succeeded, so
-`age_s` can be computed against *real* elapsed time rather than process
-lifetime. A snapshot without its timestamp is how a three-week-old catalog
-becomes today's answer.
+**Stored contents, per backend.** Native IDs, namespace, source and success
+timestamp. Public IDs are reconstructed from the namespace and native ID.
+Endpoints and backend metadata are not stored: they can contain paths or
+credentials. The timestamp lets `age_s` reflect real elapsed time.
 
 **Required behavior.**
 
@@ -396,12 +392,9 @@ becomes today's answer.
   settings files, tokens, command lines) -- not because the consumer would see
   them, but because this file outlives the process and gets copied around.
 
-**Open config decisions** (deliberately not chosen here, to be settled with the
-implementation the way the last batch was): where the file lives and how it is
-named -- a `cache_path` under `[discovery]`, defaulting beside `log_path`, is the
-shape the rest of the config would suggest -- and whether persistence is on by
-default or a `cache_persist` switch. The honest default argument is "on": the
-whole reason this exists is that the alternative costs engine starts.
+**Implemented config choices.** Persistence is on by default through
+`cache_persist = true`. `cache_path` defaults beside `log_path`; it may be
+overridden explicitly under `[discovery]`.
 
 ## Separation from `/wrap/models`
 
@@ -512,42 +505,28 @@ As shipped; each step names where it landed.
 - `/wrap/models` remains richer and separate from consumer `/v1/models`.
 - No discovery response exposes local paths or backend private configuration.
 
-These are all met and covered by `tests/test_discovery.py`. The criteria for the
-persistent cache are **not** met yet and are listed with their implementation
-steps in [Next iteration](#next-iteration-the-persistent-last-good-catalog), so
-this section stays a description of what is actually tested.
+These are all met and covered by `tests/test_discovery.py`, including persistence
+on restart, corruption fallback, persistence opt-out, and live replacement.
 
-## Next iteration: the persistent last-good catalog
+## Persistent last-good catalog implementation
 
-Requirements are in
-[Persistent last-good catalog](#persistent-last-good-catalog) and
-[Enumeration must not wake an engine](#enumeration-must-not-wake-an-engine).
-What is missing, in build order:
+The implementation uses `[discovery].cache_persist` (default `true`) and
+`[discovery].cache_path` (default beside `log_path`). It saves only live catalog
+rows, writes atomically, restores rows as stale, and reports corruption through
+the management readout and metrics log.
 
-1. Decide the config surface: where the state file lives (`[discovery].cache_path`
-   defaulting beside `log_path` is the shape the rest of the config suggests),
-   whether persistence is on by default, and the file's `version` field. Fail
-   closed on anything malformed, as every other key does.
-2. Add save/load to `DiscoveryService`: save only the rows of a catalog that
-   reached `live`, atomically; load at startup into the per-backend cache marked
-   `stale`, with the recorded success time so `age_s` is real elapsed time.
-3. Make the load path refuse to believe itself: a restored row must never be
-   `live` or `cached`, must never satisfy `refresh=1`, must never be merged with
-   a live catalog, and must never refuse a request for absence -- `stale` keeps
-   its "cannot tell" standing.
-4. Treat a corrupt, truncated or version-mismatched file as absent, with a
-   warning in the log and in `/wrap/models`, and keep serving from declared
-   routes. The failure mode to design for is a half-written file after a crash,
-   not a missing one.
-5. Give `/wrap/models` and `event: "discovery"` the extra facts an operator
-   needs from this: the persisted snapshot's age, whether the current answer came
-   from disk or from a probe, and how long the wrapper has been unable to reach
-   that backend.
-6. Add the tests below, then the invariant test that makes the whole exercise
-   worthwhile: with every backend stopped, a cold `GET /v1/models` answers from
-   the persisted catalog and issues no start, no spawn and no load.
+`POST /wrap/discover` is an explicit operator action, distinct from consumer
+model listing. It starts configured backends one at a time as needed to seed
+their live catalogs, restores only lifecycle resources it started, and returns
+per-backend results. A conflict or failed cleanup prevents unsafe starts and
+is reported as a failure. It never explicitly loads a model solely to enumerate,
+but starting a command backend can itself load a model. For the planned
+single-model llama.cpp deployment, seed only while the engine is already running;
+keep `discovery_start_backend = false`. See [LLAMACPP.md](LLAMACPP.md).
+Use `POST /wrap/discover?backend=<name>` to seed one configured backend while
+retaining previously persisted entries for the others.
 
-Acceptance criteria not yet met:
+Acceptance criteria:
 
 - A wrapper restart with all backends stopped still returns the last successful
   enumeration, each row marked `stale` with a truthful age.
@@ -630,9 +609,10 @@ The syntax for those open items, chosen and shipped (see
   `discovery = "off" | "configured"` (starting a backend for a catalog that will
   never be probed), and refused outright on an lmstudio backend, because
   discovery may not start LM Studio's REST server, let alone its supervisor.
-- **`[discovery]`** table: `ttl_s` (per-backend cache window, default 5.0) and
-  `timeout_s` (per-probe timeout, default 5.0). Both must be `> 0`; a cache that
-  never holds is the storm they exist to prevent.
+- **`[discovery]`** table: `ttl_s` (per-backend cache window, default 5.0),
+  `timeout_s` (per-probe timeout, default 5.0), `cache_persist` (default true),
+  and `cache_path` (default beside `log_path`). TTL and timeout must be `> 0`;
+  a cache that never holds is the storm they exist to prevent.
 - **Partial-failure exposure**: not in the consumer response. Strict OpenAI
   clients reject unknown top-level fields, so `/v1/models` stays exactly
   `{"object": "list", "data": [{"id", "object", "owned_by"}]}` and the failure

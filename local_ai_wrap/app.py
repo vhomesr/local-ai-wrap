@@ -12,7 +12,7 @@ import threading
 import time
 import tomllib
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -507,13 +507,16 @@ def ensure_started(b: Backend) -> None:
             return
         if b.service_name:
             state = service_state(b.service_name)
-            if state != "running":
+            if state not in ("running", "stopped"):
+                raise RuntimeError(f"backend {b.name}: cannot start service in state {state}")
+            if state == "stopped":
                 r = _sc("start", b.service_name)
                 if r.returncode not in (0, 1056):  # 1056 = already running
                     raise RuntimeError(
                         f"sc start {b.service_name} failed rc={r.returncode}: "
                         f"{(r.stdout + r.stderr).strip()[:300]}")
-                b.started_by_us = True
+                if r.returncode == 0:
+                    b.started_by_us = True
         else:
             if b.process is None or b.process.poll() is not None:
                 b.process = subprocess.Popen(b.command)
@@ -581,7 +584,11 @@ def stop_backend(b: Backend) -> None:
             "(docs/LMSTUDIO.md)")
     with b.lock:
         if b.service_name:
-            _sc("stop", b.service_name)
+            r = _sc("stop", b.service_name)
+            if r.returncode not in (0, 1062):  # 1062 = not running
+                raise RuntimeError(
+                    f"sc stop {b.service_name} failed rc={r.returncode}: "
+                    f"{(r.stdout + r.stderr).strip()[:300]}")
         elif b.process and b.process.poll() is None:
             b.process.terminate()
             try:
@@ -685,6 +692,10 @@ class Wrap:
         self._snapshot: lmstudio.Observation | None = None
         self._snapshot_at = 0.0
         self._snapshot_lock = threading.Lock()
+        self._admission_lock = threading.RLock()
+        self._discovery_lock = threading.Lock()
+        self._seed_lock = threading.Lock()
+        self._active_models: dict[str, str | None] = {}
         # backend name -> (modelKey, when the reaper first saw it). Only use is
         # honest log events: a model disappearing without an unload of ours is
         # the TTL firing, and an operator should see that in the log.
@@ -701,16 +712,160 @@ class Wrap:
         backend kind, so the operator readout and the consumer list cannot disagree
         about what the store holds.
         """
-        if self._discovery is None:
-            self._discovery = discovery.DiscoveryService(
-                self.cfg, self.cfg.discovery, start=ensure_started,
-                lmstudio_observe=lambda: self.lmstudio_snapshot(
-                    ttl=self.cfg.discovery.ttl_s),
-                log=self.log)
-        return self._discovery
+        with self._discovery_lock:
+            if self._discovery is None:
+                self._discovery = discovery.DiscoveryService(
+                    self.cfg, self.cfg.discovery, start=self.start_managed,
+                    lmstudio_observe=lambda: self.lmstudio_snapshot(
+                        ttl=self.cfg.discovery.ttl_s),
+                    log=self.log)
+            return self._discovery
 
     def model_index(self, refresh: bool = False) -> discovery.ModelIndex:
         return self.discovery.index(refresh)
+
+    def _assert_exclusive(self, target: Backend, model: str | None = None) -> None:
+        """Refuse a second configured engine or a switch during a request."""
+        for b in self.cfg.backends:
+            if b.name == target.name:
+                continue
+            if b.in_flight:
+                raise RuntimeError(f"backend {b.name!r} has an in-flight request")
+            if not b.managed:
+                continue
+            if b.process is not None and b.process.poll() is None:
+                raise RuntimeError(f"backend {b.name!r} is running")
+            if b.service_name:
+                state = service_state(b.service_name)
+                if state != "stopped":
+                    raise RuntimeError(f"backend {b.name!r} service is {state}")
+            elif backend_healthy(b, timeout=1.0):
+                raise RuntimeError(f"backend {b.name!r} is running")
+
+        if target.in_flight and target.kind == KIND_LMSTUDIO:
+            current = self._active_models.get(target.name)
+            if model != current:
+                raise RuntimeError(
+                    f"backend {target.name!r} is serving {current!r}; "
+                    f"cannot switch to {model!r} until it finishes")
+
+        lm_backends = [b for b in self.cfg.backends if b.kind == KIND_LMSTUDIO]
+        if not lm_backends:
+            return
+        client = self.lmstudio_client()
+        if client is None:
+            raise RuntimeError("cannot check LM Studio residency: runtime is not configured")
+        try:
+            status = client.daemon_status()
+            if status.get("status") == "not-running":
+                return
+            if status.get("status") != "running":
+                raise RuntimeError("cannot determine LM Studio supervisor state")
+            rows = client.ps()
+        except lmstudio.LmsError as e:
+            raise RuntimeError(f"cannot check LM Studio residency: {e}") from e
+        allowed = target.identifier if target.kind == KIND_LMSTUDIO else None
+        foreign = [r for r in rows if not allowed or r.get("identifier") != allowed]
+        if foreign:
+            raise RuntimeError("another LM Studio model is resident; refusing a second engine")
+
+    def start_managed(self, b: Backend) -> None:
+        with self._admission_lock:
+            self._assert_exclusive(b)
+            ensure_started(b)
+
+    def discover_all(self, backend: Backend | None = None) -> dict:
+        """Explicitly enumerate the selected backend or all, one at a time."""
+        if not self._seed_lock.acquire(blocking=False):
+            return {"backends": [], "success": False,
+                    "error": "discovery is already in progress"}
+        try:
+            return self._discover_all([backend] if backend else self.cfg.backends)
+        finally:
+            self._seed_lock.release()
+
+    def _discover_all(self, backends: list[Backend]) -> dict:
+        service = self.discovery
+        if not service.settings.cache_persist:
+            return {"backends": [], "success": False,
+                    "error": "persistent discovery cache is disabled"}
+        results = []
+        blocked = None
+        for b in backends:
+            started = False
+            reserved = False
+            driver = None
+            error = blocked
+            catalog = None
+            try:
+                if error:
+                    raise RuntimeError(error)
+                if b.discovery not in ("configured", "off"):
+                    with self._admission_lock:
+                        self._assert_exclusive(b)
+                        if b.managed:
+                            was_owned = b.started_by_us
+                            try:
+                                ensure_started(b)
+                            finally:
+                                started = b.started_by_us and not was_owned
+                        else:
+                            driver = self.lmstudio_driver()
+                            previously_owned = bool(driver and driver.server_started_by_us)
+                            try:
+                                self.ensure_available(b)
+                            finally:
+                                started = bool(driver and driver.server_started_by_us
+                                               and not previously_owned)
+                            self.lmstudio_snapshot(refresh=True)
+                        b.in_flight += 1
+                        reserved = True
+                catalog = service.catalog(b, refresh=True, allow_start=False)
+                catalog = replace(catalog, started_for_discovery=started)
+            except RuntimeError as e:
+                error = str(e)
+            finally:
+                with self._admission_lock:
+                    if reserved:
+                        b.in_flight -= 1
+                    if started and b.in_flight:
+                        blocked = (f"backend {b.name!r} is in use; "
+                                   "discovery left it running")
+                        error = f"{error}; {blocked}" if error else blocked
+                    elif started:
+                        try:
+                            if b.managed:
+                                stop_backend(b)
+                                if b.service_name:
+                                    deadline = time.monotonic() + b.start_timeout_s
+                                    while service_state(b.service_name) != "stopped":
+                                        if time.monotonic() >= deadline:
+                                            raise RuntimeError(
+                                                f"backend {b.name!r} did not stop in time")
+                                        time.sleep(0.5)
+                            elif driver is not None:
+                                client = self.lmstudio_client()
+                                if client is None or client.ps():
+                                    raise RuntimeError(
+                                        "LM Studio residency changed; leaving server running")
+                                if not driver.server_down():
+                                    raise RuntimeError(
+                                        "LM Studio server ownership was lost; leaving it running")
+                        except RuntimeError as e:
+                            blocked = f"discovery cleanup failed for {b.name!r}: {e}"
+                            error = f"{error}; {blocked}" if error else blocked
+            row = {"backend": b.name, "started": started,
+                   "provenance": catalog.provenance if catalog else "failed",
+                   "count": len(catalog.models) if catalog else 0,
+                   "error": error or (catalog.error if catalog else None)}
+            results.append(row)
+            self.log.write({"ts": time.time(), "event": "discovery_seed", **row})
+        return {"backends": results, "cache_warning": service.cache_warning,
+                "cache_write_error": service.cache_write_error,
+                "success": service.cache_write_error is None and all(
+                    not row["error"] and row["provenance"] == discovery.LIVE
+                    for b, row in zip(backends, results, strict=True)
+                    if b.discovery not in ("configured", "off"))}
 
     # -- LM Studio observation (read-only; None when not configured)
     def lmstudio_client(self) -> lmstudio.LmsClient | None:
@@ -811,10 +966,8 @@ class Wrap:
             return       # nothing named to route on; serve whatever is warm
         result = driver.ensure_resident(
             b.identifier, desired,
-            # No `ours`: on one card, another wrapper backend's resident model is
-            # as foreign as the GUI's. Refusing is the honest default until
-            # phase 4's `group` makes co-residency a declared decision; the
-            # message names allow_foreign_resident for whoever needs it today.
+            # Admission above also refuses foreign residents, regardless of
+            # the lower-level driver's allow_foreign setting.
             ttl_s=(b.idle_timeout_s if b.idle_timeout_s > 0 else None),
             context_length=rt.load.context_length, gpu=rt.load.gpu,
             parallel=rt.load.parallel,
@@ -829,17 +982,23 @@ class Wrap:
     def reaper(self):
         while not self._reaper_stop.wait(self.reaper_interval_s):
             now = time.time()
-            for b in self.cfg.backends:
-                if not b.managed:
-                    continue   # LM Studio owns that lifecycle; see _reap_lmstudio
-                if (b.idle_timeout_s > 0 and b.in_flight == 0
-                        and b.last_activity
-                        and now - b.last_activity > b.idle_timeout_s
-                        and backend_healthy(b, timeout=1.0)):
-                    stop_backend(b)
-                    self.log.write({"ts": now, "event": "idle_stop",
-                                    "backend": b.name})
-            self._reap_lmstudio(now)
+            with self._admission_lock:
+                for b in self.cfg.backends:
+                    if not b.managed:
+                        continue   # LM Studio owns that lifecycle; see _reap_lmstudio
+                    if (b.idle_timeout_s > 0 and b.in_flight == 0
+                            and b.last_activity
+                            and now - b.last_activity > b.idle_timeout_s
+                            and backend_healthy(b, timeout=1.0)):
+                        try:
+                            stop_backend(b)
+                        except RuntimeError as e:
+                            self.log.write({"ts": now, "event": "idle_stop_failed",
+                                            "backend": b.name, "error": str(e)})
+                        else:
+                            self.log.write({"ts": now, "event": "idle_stop",
+                                            "backend": b.name})
+                self._reap_lmstudio(now)
 
     def _reap_lmstudio(self, now: float) -> None:
         """Sleep contract, second layer (docs/LMSTUDIO.md, Sleep).
@@ -1113,6 +1272,16 @@ def make_handler(wrap: Wrap):
                 return self._send_json(200, lmstudio.runtime_view(
                     cfg, obs, wrap.lmstudio_driver()))
             parts = path.strip("/").split("/")
+            if method == "POST" and path == "/wrap/discover":
+                params = urllib.parse.parse_qs(query, keep_blank_values=True)
+                names = params.get("backend")
+                if names is not None and (len(names) != 1 or not names[0]):
+                    return self._send_json(400, {"error": "specify one backend name"})
+                backend = cfg.backend_named(names[0]) if names else None
+                if names and backend is None:
+                    return self._send_json(404, {"error": f"unknown backend {names[0]!r}"})
+                result = wrap.discover_all(backend)
+                return self._send_json(200 if result["success"] else 503, result)
             if (method == "POST" and len(parts) == 4 and parts[:2] == ["wrap", "services"]
                     and parts[3] in ("start", "stop", "restart")):
                 b = cfg.backend_named(parts[2])
@@ -1127,10 +1296,14 @@ def make_handler(wrap: Wrap):
                                  "to the wrapper (docs/LMSTUDIO.md)",
                         "backend": b.name})
                 try:
-                    if parts[3] in ("stop", "restart"):
-                        stop_backend(b)
-                    if parts[3] in ("start", "restart"):
-                        ensure_started(b)
+                    with wrap._admission_lock:
+                        if parts[3] in ("stop", "restart"):
+                            if b.in_flight:
+                                return self._send_json(
+                                    409, {"error": f"backend {b.name!r} is in use"})
+                            stop_backend(b)
+                        if parts[3] in ("start", "restart"):
+                            wrap.start_managed(b)
                 except RuntimeError as e:
                     return self._send_json(502, {"error": str(e)})
                 return self._send_json(200, backend_state(b))
@@ -1152,38 +1325,33 @@ def make_handler(wrap: Wrap):
                       "route": route,
                       "method": method, "path": path, "status": None,
                       "latency_s": None, "ttft_s": None, "error": None}
-            try:
-                wrap.ensure_available(b)
-            except RuntimeError as e:
-                record.update(status=502, error=str(e),
-                              latency_s=round(time.time() - started, 3),
-                              memory=memory_pressure())
-                wrap.log.write(record)
-                return self._send_json(502, {"error": str(e), "backend": b.name})
-            refusal = wrap.route_refusal(b, native)
-            if refusal:
-                # The client asked for something this engine cannot run; saying
-                # so now is cheaper than a load that fails after connecting.
-                # Health comes first: with no server answering, the model
-                # question is moot and "not in the store" would mislead.
-                record.update(status=503, error=refusal,
-                              latency_s=round(time.time() - started, 3),
-                              memory=memory_pressure())
-                wrap.log.write(record)
-                return self._send_json(503, {"error": refusal, "backend": b.name})
-            try:
-                # Residency after admission, never before: a model this engine
-                # cannot run is refused in milliseconds, while loading one it can
-                # run costs minutes. LmsError is a RuntimeError, so a load LM
-                # Studio refused arrives as the same 502-with-reason shape.
-                wrap.ensure_resident(b, native)
-            except RuntimeError as e:
-                record.update(status=502, error=str(e),
-                              latency_s=round(time.time() - started, 3),
-                              memory=memory_pressure())
-                wrap.log.write(record)
-                return self._send_json(502, {"error": str(e), "backend": b.name})
-            b.in_flight += 1; b.requests += 1; b.last_activity = time.time()
+            with wrap._admission_lock:
+                try:
+                    wrap._assert_exclusive(b, native)
+                    wrap.ensure_available(b)
+                except RuntimeError as e:
+                    record.update(status=502, error=str(e),
+                                  latency_s=round(time.time() - started, 3),
+                                  memory=memory_pressure())
+                    wrap.log.write(record)
+                    return self._send_json(502, {"error": str(e), "backend": b.name})
+                refusal = wrap.route_refusal(b, native)
+                if refusal:
+                    record.update(status=503, error=refusal,
+                                  latency_s=round(time.time() - started, 3),
+                                  memory=memory_pressure())
+                    wrap.log.write(record)
+                    return self._send_json(503, {"error": refusal, "backend": b.name})
+                try:
+                    wrap.ensure_resident(b, native)
+                except RuntimeError as e:
+                    record.update(status=502, error=str(e),
+                                  latency_s=round(time.time() - started, 3),
+                                  memory=memory_pressure())
+                    wrap.log.write(record)
+                    return self._send_json(502, {"error": str(e), "backend": b.name})
+                b.in_flight += 1; b.requests += 1; b.last_activity = time.time()
+                wrap._active_models[b.name] = native
             tail = bytearray()
             try:
                 p = b.parsed
@@ -1224,7 +1392,10 @@ def make_handler(wrap: Wrap):
                     except OSError:
                         pass
             finally:
-                b.in_flight -= 1; b.last_activity = time.time()
+                with wrap._admission_lock:
+                    b.in_flight -= 1; b.last_activity = time.time()
+                    if not b.in_flight:
+                        wrap._active_models.pop(b.name, None)
                 record["latency_s"] = round(time.time() - started, 3)
                 record.update(extract_metrics(bytes(tail)))
                 record["memory"] = memory_pressure()

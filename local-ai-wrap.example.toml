@@ -53,14 +53,13 @@ models = ["strata-qwen4"]
 # is asked at most once per ttl_s however many clients ask. Both knobs are
 # anti-storm settings, which is why refresh=1 is not offered to consumers: it is
 # on /wrap/models, where an operator re-reads the catalogs after a download.
-# Known limit: this cache lives in the process, so a restart re-probes every
-# backend, and one that is stopped then contributes only its declared `models`
-# rows instead of the catalog it last really had. Persisting the last successful
-# enumeration is the next iteration: docs/DISCOVERY_PROXY.md, "Persistent
-# last-good catalog".
+# Successful live enumerations are persisted beside log_path by default.
+# The restored rows are stale, cannot satisfy refresh=1, and yield to live answers.
 # [discovery]
 # ttl_s = 5.0                        # how long one backend's answer is reused
 # timeout_s = 5.0                    # how long a probe may take before it fails
+# cache_persist = true               # save only successful live catalogs
+# cache_path = "local-ai-wrap.discovery.json" # default: beside log_path
 
 # Command backend example (no Windows service):
 # [[backends]]
@@ -134,9 +133,7 @@ models = ["strata-qwen4"]
 # drain_timeout_s = 30               # how long a switch waits for a generation to finish
 # identifier = "wrap-lmstudio"       # one identifier per backend, always
 # server_idle_timeout_s = 1800       # stop the REST server after this idle (0 = keep it)
-# # allow_foreign_resident = false   # true => load anyway with someone else's
-# # model resident. The default refuses: two models on one card is an
-# # out-of-memory crash, and the other model may be another tool's work.
+# # allow_foreign_resident = false   # wrapper admission still refuses foreign residents
 # END LMSTUDIO EXAMPLE
 #
 # Uncomment both halves together: a kind = "lmstudio" backend without a

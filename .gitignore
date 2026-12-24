@@ -2,5 +2,10 @@ __pycache__/
 *.pyc
 local-ai-wrap.toml
 *.jsonl
+.env
+.env.*
+local-ai-wrap.discovery.json
 .pytest_cache/
 .venv/
+.ruff_cache/
+.github/

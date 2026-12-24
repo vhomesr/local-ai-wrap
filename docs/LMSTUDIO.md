@@ -6,6 +6,16 @@ without the desktop GUI in the loop.
 All behaviour below was verified against LM Studio 0.4.32+3 on the
 development box; `lms.exe` CLI commit `8099d2a`.
 
+## Separate llama.cpp deployment
+
+[LLAMACPP.md](LLAMACPP.md) records the planned standalone engine. It will share
+the existing GGUF cache rooted at `C:\Software\LMStudio`, including nested
+`models` directories, without copying, moving or modifying model files.
+It will not replace LM Studio's supervisor, engine packs or settings.
+The wrapper will manage the standalone process through its existing command
+backend lifecycle and admission checks; explicit llama.cpp requests must fail
+on that backend's errors, not be redirected to LM Studio.
+
 ## Who owns what
 
 The existing struct treats a backend as a process: the wrapper spawns it and
@@ -141,7 +151,7 @@ group          = "gpu0"             # not yet: phase 4 (admission across backend
 exclusive      = true               # not yet: phase 4
 identifier     = "wrap-lmstudio"    # default wrap-<name>
 server_idle_timeout_s = 1800        # 0 = keep the server up
-allow_foreign_resident = false      # true = load anyway with someone else's model resident
+allow_foreign_resident = false      # accepted, but wrapper admission still refuses foreign models
 
 [runtime.lmstudio.load]              # 1:1 with verified `lms load` flags
 context_length = 8192
@@ -185,8 +195,7 @@ marked `stale` instead of probing (or, failing that, falling back to declared
 routes). The distinction is the point -- backend-native rows are a snapshot of
 LM Studio's words with an age attached, they yield the moment it answers, and
 they carry no identity or capability authority of their own. See
-[Persistent last-good catalog](DISCOVERY_PROXY.md#persistent-last-good-catalog);
-this is specified and not yet implemented.
+[Persistent last-good catalog](DISCOVERY_PROXY.md#persistent-last-good-catalog).
 
 The `/wrap/models` readout is operator-facing and separate from that consumer
 list: it may show catalog-only entries, residency and admission diagnostics, and
@@ -201,9 +210,9 @@ stopped server therefore means CLI discovery; once it is up, the API list is
 authoritative. The readout includes `catalog_source` so callers can tell which
 source supplied it.
 
-`allow_foreign_resident` is per-backend on purpose: the refusal it overrides is
-about one card's memory, and the model already loaded may be someone else's
-work. The error message names both the model and the identifier it found.
+`allow_foreign_resident` is accepted for compatibility with the driver's
+lower-level policy, but wrapper-wide admission currently refuses a foreign
+resident model even when it is true. It does not opt out of exclusive admission.
 
 ## Reconcile loop
 
@@ -221,7 +230,7 @@ ensure_resident():
     assert jit off                               # re-read: the app can flip it at any time
     actual = lms ps --json                       # the only truth about residency
     if ours and correct: done                    # a warm model is never touched
-    if someone else's model is resident: refuse  # unless allow_foreign_resident
+    if someone else's model is resident: refuse  # wrapper-wide admission
     if ours and wrong key: lms unload <identifier>       # always unload before switching
     lms load <key> -c.. --gpu.. --parallel.. --ttl.. --identifier.. -y
     wait for identifier in lms ps --json, bounded by start_timeout_s
@@ -234,10 +243,10 @@ crash. `lms load` returning success without the identifier appearing in
 
 On a request for a *different* model under the same backend identifier, the
 driver unloads the resident model before loading the new one. This enforces one
-resident model per identifier, but there is a current safety gap: that switch
-path does **not** drain an in-flight generation first. The idle reaper does
-drain before unloading; the switch path can cut off a generation already in
-progress. Do not treat switching during concurrent requests as safe yet.
+resident model per identifier; the switch path refuses a different model while a
+wrapper request is in flight. The idle
+reaper also drains before unloading. Requests outside the wrapper are not
+tracked by its in-flight counter.
 
 There is no manual LM Studio unload endpoint under `/wrap/`. The driver has an
 internal unload operation for switching and the reaper, but
@@ -263,8 +272,8 @@ Three distinct sources, three rules:
 | Source | Rule |
 | --- | --- |
 | LM Studio JIT loading (any client request loads a model) | `jit = "require_off"`, asserted again inside the driver on every load. LM Studio's native `/v1/models` lists only resident models with JIT off; the wrapper's consumer `GET /v1/models` therefore queries the store through `catalog_source`, so unloaded, proxyable models stay discoverable and a request -- never a listing -- is what loads one |
-| Switching models while another is resident | one `identifier` per lmstudio backend, `lms unload <identifier>` before loading a different key. The switch does not yet drain in-flight requests first. `lms unload --all` is refused rather than used: it would evict models the GUI or another backend loaded |
-| Two backends sharing the GPU (LM Studio vs PolyStrata `:8080` vs Strata `:8081`) | phase 4's `group` admission. Until then a foreign resident model -- another wrapper backend's or the GUI's -- is refused, so the failure is a named 502 instead of an out-of-memory crash |
+| Switching models while another is resident | one `identifier` per lmstudio backend; a different request is refused while a wrapper request is in flight, then `lms unload <identifier>` precedes a new load. `lms unload --all` is refused rather than used |
+| Multiple configured backends | the wrapper serializes admission and refuses a second managed engine or a foreign LM Studio resident model. This applies within one wrapper process, not to independent starts or unconfigured backends. Configurable admission groups and VRAM budgets remain phase 4 |
 
 Supporting guarantees: per-backend single-flight load (existing lock), a fixed
 `--identifier` so identifier-level duplicates cannot exist, concurrency via
@@ -630,9 +639,9 @@ server is behaving oddly, and `resident`, which is what is warm right now.
    evicted), TTL as primary with the reaper as backstop, and `lms server stop`
    only for a server this process started. Request order is admission ->
    server -> residency, so a doomed model is refused before anything expensive
-   starts. Model switches unload the previous key before loading the new one,
-   but do not yet drain in-flight generations; no manual unload management
-   endpoint exists. See the lifecycle caveats above.
+   starts. Model switches are refused while wrapper requests are in flight and
+   unload the previous key before loading the new one; no manual unload
+   management endpoint exists. See the lifecycle caveats above.
 3. **Engine policy, read side. Done.** `lms runtime ls` is parsed for the
    `SELECTED` check mark (no `--json` exists for it), drift is measured against
    that rather than against the app's preferences file alone, a disagreement

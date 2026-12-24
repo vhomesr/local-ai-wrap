@@ -3,6 +3,8 @@
 The consumer discovery contract, its config schema and its acceptance tests are
 in [DISCOVERY_PROXY.md](DISCOVERY_PROXY.md); LM Studio's owned-versus-observed
 boundary is in [LMSTUDIO.md](LMSTUDIO.md).
+The standalone engine deployment policy and verification gates are in
+[LLAMACPP.md](LLAMACPP.md); that deployment is planned, not installed.
 
 Thin front-end/passthrough in front of local inference services
 (PolyStrata, Strata, llama.cpp, ...). One always-on lightweight service;
@@ -19,14 +21,20 @@ heavy inference services run only while in demand.
   LM Studio is the exception: its supervisor is not started by the wrapper;
   with vendor JIT disabled, the router explicitly loads the configured model
   through `lms` before forwarding.
+- **Exclusive admission.** One wrapper process serializes starts and model
+  switches across configured backends. It refuses to start a second configured
+  managed backend while another is running, and checks LM Studio's resident
+  models before admitting another engine. It refuses LM Studio model switches
+  while requests are in flight. Independently started or unconfigured services
+  are outside this process's coordination.
 - **Idle stop is active.** A reaper thread stops a backend after
   `idle_timeout_s` with zero in-flight requests. Stop = Windows service
   stop (`sc.exe stop`) or process terminate for command backends.
   `idle_timeout_s = 0` means never auto-stop.
   An `lmstudio` backend has no process to stop: idle means `lms unload` of
   its own identifier, with `--ttl` at load as the primary and the reaper as
-  the backstop. A model switch unloads before loading, but currently does not
-  drain an in-flight generation first; see [LMSTUDIO.md](LMSTUDIO.md).
+  the backstop. A model switch is refused while a generation is in flight;
+  otherwise it unloads before loading; see [LMSTUDIO.md](LMSTUDIO.md).
 - **Backends are config, not code.** Each `[[backends]]` entry: name,
   `base_url`, health path, and either `service_name` (Windows service,
   controlled via `sc.exe`) or `command` (argv list, spawned/terminated).
@@ -60,20 +68,18 @@ heavy inference services run only while in demand.
   metadata in that response. Answers are cached per backend for
   `[discovery].ttl_s`, and `refresh=1` is honoured only on `/wrap/models`, the
   richer management readout that carries residency, TTL and provenance.
-- **Listing never wakes an engine, and remembering is how that stays free.**
+- **Listing normally does not wake an engine, and remembering keeps that cheap.**
   Starting a backend is what an inference request earns, not what a model list
   costs: these engines are tens of GB resident and minutes to cold start, and
   OpenAI clients list models on startup and on an interval. So the answer must
   be available without touching the backends, which means the last successful
   enumeration has to be written to disk and reloaded as `stale` -- otherwise a
   wrapper restart erases the only thing that made the rule cheap to keep, and the
-  first request after boot is a probe of every engine on the box. Today's cache
-  is in-process only (a restart re-probes, and backends that are down fall back
-  to declared routes); the persisted cache is specified in
-  [DISCOVERY_PROXY.md](DISCOVERY_PROXY.md#persistent-last-good-catalog) and is
-  not implemented yet. The snapshot is a cache and never a registry: its rows are
-  stale by definition, yield to any backend that answers, and never satisfy
-  `refresh=1`.
+  first request after boot would probe every engine on the box. The persisted
+  snapshot is a cache and never a registry: restored rows are stale, yield to
+  live answers, and never satisfy `refresh=1`. An operator can explicitly seed
+  it with `POST /wrap/discover`. Ordinary listing starts a managed backend only
+  when its operator has explicitly enabled `discovery_start_backend`.
 - **Metrics JSONL, append-only.** One line per proxied request:
   timestamps, backend, model (the ID the client asked for), `native_model` (the
   backend's own ID, only when it differs), `route` (how it was chosen:

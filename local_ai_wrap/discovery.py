@@ -27,11 +27,15 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
+import os
+import tempfile
 import threading
 import time
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import lmstudio
@@ -92,9 +96,12 @@ class DiscoverySettings:
     """The [discovery] table: anti-storm knobs, not per-model policy."""
     ttl_s: float = 5.0
     timeout_s: float = 5.0
+    cache_persist: bool = True
+    cache_path: str | None = None
 
 
-_DISCOVERY_KEYS = {"ttl_s", "timeout_s"}
+_DISCOVERY_KEYS = {"ttl_s", "timeout_s", "cache_persist", "cache_path"}
+_PERSIST_VERSION = 1
 
 
 def settings_from_config(table) -> DiscoverySettings:
@@ -116,8 +123,19 @@ def settings_from_config(table) -> DiscoverySettings:
                 "polling storm this setting exists to prevent")
         return value
 
+    cache_persist = table.get("cache_persist", True)
+    if not isinstance(cache_persist, bool):
+        raise ValueError("discovery.cache_persist must be true or false")
+    cache_path = table.get("cache_path")
+    if cache_path is not None:
+        if not isinstance(cache_path, str) or not cache_path.strip():
+            raise ValueError("discovery.cache_path must be a non-empty string")
+        cache_path = cache_path.strip()
+
     return DiscoverySettings(ttl_s=positive("ttl_s", 5.0),
-                             timeout_s=positive("timeout_s", 5.0))
+                             timeout_s=positive("timeout_s", 5.0),
+                             cache_persist=cache_persist,
+                             cache_path=cache_path)
 
 
 def valid_namespace(value, backend_name: str) -> str:
@@ -286,6 +304,7 @@ class _Cache:
     last_good: BackendCatalog | None = None
     generation: int = 0
     probes: int = 0
+    retry_at: float = 0.0
 
 
 class DiscoveryService:
@@ -311,6 +330,155 @@ class DiscoveryService:
         self._log = log
         self._caches: dict[str, _Cache] = {}
         self._caches_lock = threading.Lock()
+        self._cache_persist = bool(self.settings.cache_persist)
+        self._cache_path = self._resolve_cache_path()
+        self.cache_warning: str | None = None
+        self.cache_write_error: str | None = None
+        self._cache_lock = threading.Lock()
+        self._persisted: dict[str, dict] = {}
+        if self._cache_persist:
+            self._load_persisted()
+
+    def _resolve_cache_path(self) -> Path:
+        if self.settings.cache_path:
+            return Path(self.settings.cache_path)
+        log_path = Path(self.cfg.log_path)
+        return log_path.with_name(
+            f"{log_path.stem}.discovery.json")
+
+    def _warning(self, message: str) -> None:
+        self.cache_warning = message
+        if self._log is not None:
+            self._log.write({
+                "ts": time.time(),
+                "event": "discovery_cache",
+                "warning": message,
+                "cache_path": str(self._cache_path),
+            })
+
+    def _load_persisted(self) -> None:
+        try:
+            if not self._cache_path.exists():
+                return
+            raw = json.loads(self._cache_path.read_text(encoding="utf-8"))
+            if (not isinstance(raw, dict) or type(raw.get("version")) is not int
+                    or raw.get("version") != _PERSIST_VERSION):
+                self._warning("persistent discovery catalog is absent: "
+                              "unsupported or missing state-file version")
+                return
+            backends = raw.get("backends")
+            if not isinstance(backends, dict):
+                raise ValueError("backends must be an object")
+
+            configured = {b.name: b for b in self.cfg.backends}
+            restored: list[tuple[Backend, BackendCatalog]] = []
+            persisted: dict[str, dict] = {}
+            for name, record in backends.items():
+                backend = configured.get(name)
+                if backend is None:
+                    continue
+                if backend.discovery in ("configured", "off"):
+                    continue
+                if not isinstance(record, dict):
+                    raise ValueError(f"backend {name!r} record must be an object")
+                namespace = record.get("namespace")
+                fetched_at = record.get("fetched_at")
+                source = record.get("source")
+                models = record.get("models")
+                if namespace != backend.namespace:
+                    continue
+                if (isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float))
+                        or not math.isfinite(fetched_at) or fetched_at <= 0):
+                    raise ValueError(f"backend {name!r} has no valid fetched_at")
+                if not isinstance(source, str) or not source:
+                    raise ValueError(f"backend {name!r} has no valid source")
+                if not isinstance(models, list):
+                    raise ValueError(f"backend {name!r} has an invalid models list")
+
+                native_ids: list[str] = []
+                seen: set[str] = set()
+                for native_id in models:
+                    if not isinstance(native_id, str) or not native_id:
+                        raise ValueError(f"backend {name!r} contains an invalid model ID")
+                    if native_id not in seen:
+                        seen.add(native_id)
+                        native_ids.append(native_id)
+
+                catalog = BackendCatalog(
+                    backend=name,
+                    namespace=namespace,
+                    mode=backend.discovery,
+                    provenance=STALE,
+                    models=tuple(
+                        DiscoveredModel(
+                            backend=name,
+                            namespace=namespace,
+                            native_id=native_id,
+                            provenance=STALE,
+                            source=source,
+                        )
+                        for native_id in native_ids
+                    ),
+                    source=source,
+                    error="restored from persistent last-good catalog; backend not yet probed",
+                    fetched_at=float(fetched_at),
+                    cache="restored",
+                )
+                restored.append((backend, catalog))
+                persisted[name] = {"namespace": namespace, "source": source,
+                                   "fetched_at": float(fetched_at), "models": native_ids}
+            for backend, catalog in restored:
+                cache = self._cache(backend)
+                cache.last_good = catalog
+                cache.catalog = catalog
+                cache.retry_at = time.monotonic() + self.settings.ttl_s
+            self._persisted = persisted
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
+            self._warning(
+                f"persistent discovery catalog is absent: could not read "
+                f"{str(self._cache_path)!r}: {type(e).__name__}: {e}")
+
+    def _save_persisted(self, catalog: BackendCatalog) -> None:
+        if not self._cache_persist:
+            return
+        if catalog.provenance not in EVIDENCE or catalog.source is None:
+            return
+        with self._cache_lock:
+            self._persisted[catalog.backend] = {
+                "namespace": catalog.namespace,
+                "source": catalog.source,
+                "fetched_at": catalog.fetched_at,
+                "models": list(dict.fromkeys(
+                    model.native_id for model in catalog.models)),
+            }
+            payload = {"version": _PERSIST_VERSION, "backends": self._persisted}
+            temp_path = None
+            try:
+                self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", dir=self._cache_path.parent,
+                        prefix=f".{self._cache_path.name}.", suffix=".tmp",
+                        delete=False) as handle:
+                    temp_path = Path(handle.name)
+                    json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temp_path, self._cache_path)
+                self.cache_write_error = None
+                self.cache_warning = None
+            except OSError as e:
+                self.cache_write_error = (
+                    f"could not write persistent discovery catalog "
+                    f"{str(self._cache_path)!r}: {type(e).__name__}: {e}")
+                self._warning(self.cache_write_error)
+            finally:
+                if temp_path is not None:
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except OSError as e:
+                        self.cache_write_error = (
+                            f"could not remove discovery cache temporary file: {e}")
+                        self._warning(self.cache_write_error)
 
     # -- the static routing table (config only, never a catalog)
     def namespaces(self) -> dict[str, str]:
@@ -325,7 +493,8 @@ class DiscoveryService:
             return self._caches.setdefault(backend.name, _Cache())
 
     # -- public API
-    def catalog(self, backend: Backend, refresh: bool = False) -> BackendCatalog:
+    def catalog(self, backend: Backend, refresh: bool = False,
+                allow_start: bool = True) -> BackendCatalog:
         """This backend's catalog, from cache when the cache is inside the TTL.
 
         The TTL check is re-read *inside* the lock, so concurrent misses queue
@@ -341,13 +510,20 @@ class DiscoveryService:
                     and (current.age_s() or 0.0) < self.settings.ttl_s):
                 return replace(current, provenance=CACHED,
                                cache="shared" if cache.generation != seen else "hit")
-            fresh = self._probe(backend)
+            if (not refresh and current is not None and current.provenance == STALE
+                    and time.monotonic() < cache.retry_at):
+                return current
+            fresh = self._probe(backend, allow_start=allow_start)
             if fresh.probed:
                 cache.probes += 1
                 fresh = replace(fresh, probes=cache.probes)
                 self._record(fresh, refresh)
+            if fresh.provenance == OFF:
+                cache.catalog = fresh
+                return fresh
             if fresh.source is not None:                  # the adapter answered
                 cache.catalog = cache.last_good = fresh
+                self._save_persisted(fresh)
                 return replace(fresh, cache="refresh" if refresh else "miss")
             # The probe failed. Keep what we last knew -- marked, with the current
             # error attached -- because a backend failing must not erase models a
@@ -355,10 +531,11 @@ class DiscoveryService:
             if cache.last_good is not None and backend.discovery in ("auto", "api"):
                 stale = replace(cache.last_good, provenance=STALE, error=fresh.error,
                                 endpoint=fresh.endpoint, latency_s=fresh.latency_s,
-                                cache="stale",
+                                cache="restored" if cache.catalog.cache == "restored" else "stale",
                                 models=tuple(replace(m, provenance=STALE)
                                              for m in cache.last_good.models))
                 cache.catalog = stale
+                cache.retry_at = time.monotonic() + self.settings.ttl_s
                 return stale
             if backend.discovery == "auto":
                 # Nothing live yet and nothing cached: the operator's declared
@@ -386,10 +563,13 @@ class DiscoveryService:
                           aliases=self.aliases(), namespaces=self.namespaces(),
                           backends={b.name: b for b in self.cfg.backends},
                           ttl_s=self.settings.ttl_s,
-                          default_backend=self.cfg.backend_for_model(None))
+                          default_backend=self.cfg.backend_for_model(None),
+                          cache_warning=self.cache_warning,
+                          cache_path=str(self._cache_path),
+                          cache_persist=self._cache_persist)
 
     # -- the adapters
-    def _probe(self, backend: Backend) -> BackendCatalog:
+    def _probe(self, backend: Backend, allow_start: bool = True) -> BackendCatalog:
         """One adapter call, timed. Failures become .error, never an exception."""
         if backend.discovery == "off":
             return BackendCatalog(backend=backend.name, namespace=backend.namespace,
@@ -402,7 +582,8 @@ class DiscoveryService:
             rows, source, error, excluded, endpoint, woke = self._lmstudio_rows(backend)
             native_of = lmstudio_native_id
         else:
-            rows, source, error, excluded, endpoint, woke = self._http_rows(backend)
+            rows, source, error, excluded, endpoint, woke = self._http_rows(
+                backend, allow_start=allow_start)
             native_of = openai_native_id
         models: list[DiscoveredModel] = []
         if source is not None:
@@ -422,7 +603,8 @@ class DiscoveryService:
             fetched_at=time.time() if source is not None else 0.0,
             probed=True, excluded=excluded, started_for_discovery=woke)
 
-    def _http_rows(self, backend: Backend) -> tuple[list[dict], str | None, str | None,
+    def _http_rows(self, backend: Backend,
+                   allow_start: bool = True) -> tuple[list[dict], str | None, str | None,
                                                      int, str, bool]:
         """The OpenAI-compatible model-list adapter, per-backend endpoint.
 
@@ -433,7 +615,8 @@ class DiscoveryService:
         endpoint = f"{backend.base_url}{backend.discovery_path}"
         error: str | None = None
         woke = False
-        if backend.discovery_start_backend and self._start is not None:
+        if (allow_start and backend.discovery_start_backend
+                and self._start is not None):
             # Starting a process the wrapper owns is manager work, and the normal
             # lifecycle path owns the single-flight and the health timeout. It is
             # still only on the operator's word: a model list must not wake a
@@ -546,7 +729,10 @@ class ModelIndex:
     def __init__(self, entries: dict[str, DiscoveredModel],
                  catalogs: dict[str, BackendCatalog], aliases: dict[str, str],
                  namespaces: dict[str, str], backends: dict[str, Backend],
-                 ttl_s: float, default_backend: Backend):
+                 ttl_s: float, default_backend: Backend,
+                 cache_warning: str | None = None,
+                 cache_path: str | None = None,
+                 cache_persist: bool = True):
         self.entries = entries
         self.catalogs = catalogs
         self.aliases = aliases
@@ -554,6 +740,9 @@ class ModelIndex:
         self.backends = backends
         self.ttl_s = ttl_s
         self.default_backend = default_backend
+        self.cache_warning = cache_warning
+        self.cache_path = cache_path
+        self.cache_persist = cache_persist
 
     # -- helpers
     def _hint(self) -> str:
@@ -692,7 +881,10 @@ def report(index: ModelIndex) -> dict:
                      "age_s": c.age_s(now), "latency_s": c.latency_s,
                      "probes": c.probes, "error": c.error,
                      "started_for_discovery": c.started_for_discovery})
-    return {"ttl_s": index.ttl_s, "models": len(index.entries), "backends": rows}
+    return {"ttl_s": index.ttl_s, "models": len(index.entries), "backends": rows,
+            "cache_persist": index.cache_persist,
+            "cache_path": index.cache_path,
+            "cache_warning": index.cache_warning}
 
 
 # --- the one allowed payload edit -------------------------------------------

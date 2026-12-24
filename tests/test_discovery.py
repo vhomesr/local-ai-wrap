@@ -15,11 +15,14 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import test_lmstudio as tl   # noqa: I001  (FakeClient, FakeDriver, lm_config, ...)
 import test_wrap             # noqa: I001  (serve, status)
 
+import local_ai_wrap.app as app_module
 from local_ai_wrap import discovery, lmstudio
 from local_ai_wrap.app import Backend, Config, ConfigError, Wrap, load_config
 from local_ai_wrap.discovery import (
@@ -127,10 +130,11 @@ def _send(handler, status, obj):
 
 
 def serve_all(*fakes, tmp_path, config=None, **wrap_kw):
-    """A wrapper and its HTTP server over the given fakes: (wrap, port, teardown)."""
+    """Isolate routing tests from lifecycle admission with multiple live fake servers."""
     cfg = config or Config(listen_port=0, log_path=str(tmp_path / "log.jsonl"),
                            backends=[f.backend() for f in fakes])
     wrap = Wrap(cfg, **wrap_kw)
+    wrap._assert_exclusive = lambda *_: None
     srv, port = test_wrap.serve(wrap)
 
     def teardown():
@@ -483,7 +487,9 @@ def test_an_exact_native_match_resolves_and_ambiguity_names_both_public_ids(tmp_
         teardown()
     a2 = FakeBackend("alpha", ["qwen/qwen3"], declared=[], default=True)
     b2 = FakeBackend("beta", ["qwen/qwen3"], declared=[])
-    wrap, port, teardown = serve_all(a2, b2, tmp_path=tmp_path)
+    second_path = tmp_path / "second"
+    second_path.mkdir()
+    wrap, port, teardown = serve_all(a2, b2, tmp_path=second_path)
     try:
         status, raw = post_json(port, "/v1/chat/completions", {"model": "qwen/qwen3"})
         error = json.loads(raw)["error"]
@@ -640,6 +646,476 @@ def test_discovery_start_backend_is_the_only_way_a_list_wakes_a_service(tmp_path
     finally:
         wrap.discovery._start = real
         teardown()
+
+
+def test_seed_starts_and_stops_managed_backends_sequentially(tmp_path, monkeypatch):
+    states = {"alpha": "stopped", "beta": "stopped"}
+    actions = []
+    backends = [Backend(name=name, base_url="http://127.0.0.1:1",
+                        service_name=name, models=[], default=name == "alpha")
+                for name in states]
+    cfg = Config(log_path=str(tmp_path / "log.jsonl"), backends=backends)
+    wrap = Wrap(cfg)
+
+    def start(b):
+        assert all(state == "stopped" for state in states.values())
+        states[b.name] = "running"
+        b.started_by_us = True
+        actions.append(("start", b.name))
+
+    def stop(b):
+        states[b.name] = "stopped"
+        b.started_by_us = False
+        actions.append(("stop", b.name))
+
+    def probe(b, path, timeout):
+        assert states[b.name] == "running"
+        actions.append(("probe", b.name))
+        return [{"id": f"{b.name}-model", "secret": "not for disk"}]
+
+    monkeypatch.setattr(app_module, "service_state", lambda name: states[name])
+    monkeypatch.setattr(app_module, "ensure_started", start)
+    monkeypatch.setattr(app_module, "stop_backend", stop)
+    wrap._discovery = discovery.DiscoveryService(cfg, cfg.discovery, http_probe=probe,
+                                                  log=wrap.log)
+    srv, port = test_wrap.serve(wrap)
+    try:
+        status, response = call(port, "POST", "/wrap/discover")
+        result = json.loads(response)
+        assert status == 200 and result["success"]
+        assert actions == [("start", "alpha"), ("probe", "alpha"), ("stop", "alpha"),
+                           ("start", "beta"), ("probe", "beta"), ("stop", "beta")]
+        snapshot = (tmp_path / "log.discovery.json").read_text(encoding="utf-8")
+        assert set(json.loads(snapshot)["backends"]) == {"alpha", "beta"}
+        assert "not for disk" not in snapshot
+        assert "127.0.0.1" not in snapshot
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_seed_refuses_conflict_without_stopping_a_running_backend(tmp_path, monkeypatch):
+    a = Backend(name="alpha", base_url="http://127.0.0.1:1",
+                service_name="alpha", default=True)
+    b = Backend(name="beta", base_url="http://127.0.0.1:2", service_name="beta")
+    cfg = Config(log_path=str(tmp_path / "log.jsonl"), backends=[a, b])
+    states = {"alpha": "running", "beta": "stopped"}
+    actions = []
+    monkeypatch.setattr(app_module, "service_state", lambda name: states[name])
+    monkeypatch.setattr(app_module, "ensure_started", lambda backend: actions.append(
+        ("start", backend.name)))
+    monkeypatch.setattr(app_module, "stop_backend", lambda backend: actions.append(
+        ("stop", backend.name)))
+    wrap = Wrap(cfg)
+    wrap._discovery = discovery.DiscoveryService(
+        cfg, cfg.discovery, http_probe=lambda *_: [{"id": "m"}], log=wrap.log)
+    result = wrap.discover_all()
+    assert not result["success"]
+    assert result["backends"][0]["provenance"] == "live"
+    assert "alpha" in result["backends"][1]["error"]
+    assert ("start", "beta") not in actions
+    assert not any(action == "stop" for action, _ in actions)
+
+
+def test_seed_selects_one_backend_and_rejects_bad_names(tmp_path, monkeypatch):
+    states = {"alpha": "stopped", "beta": "stopped"}
+    backends = [Backend(name=name, base_url="http://127.0.0.1:1",
+                        service_name=name, default=name == "alpha") for name in states]
+    actions = []
+
+    def start(b):
+        states[b.name] = "running"
+        b.started_by_us = True
+        actions.append(("start", b.name))
+
+    def stop(b):
+        states[b.name] = "stopped"
+        b.started_by_us = False
+        actions.append(("stop", b.name))
+
+    monkeypatch.setattr(app_module, "service_state", lambda name: states[name])
+    monkeypatch.setattr(app_module, "ensure_started", start)
+    monkeypatch.setattr(app_module, "stop_backend", stop)
+    cfg = Config(log_path=str(tmp_path / "log.jsonl"), backends=backends)
+    wrap = Wrap(cfg)
+    wrap._discovery = discovery.DiscoveryService(
+        cfg, cfg.discovery, http_probe=lambda *_: [{"id": "m"}], log=wrap.log)
+    srv, port = test_wrap.serve(wrap)
+    try:
+        status, response = call(port, "POST", "/wrap/discover?backend=beta")
+        result = json.loads(response)
+        assert status == 200 and result["success"]
+        assert [row["backend"] for row in result["backends"]] == ["beta"]
+        assert actions == [("start", "beta"), ("stop", "beta")]
+        assert set(json.loads((tmp_path / "log.discovery.json").read_text(
+            encoding="utf-8"))["backends"]) == {"beta"}
+        assert call(port, "POST", "/wrap/discover?backend=missing")[0] == 404
+        assert call(port, "POST", "/wrap/discover?backend=")[0] == 400
+        assert call(port, "POST", "/wrap/discover?backend=alpha&backend=beta")[0] == 400
+        assert actions == [("start", "beta"), ("stop", "beta")]
+        restarted = Wrap(cfg)
+        restarted._discovery = discovery.DiscoveryService(
+            cfg, cfg.discovery, http_probe=lambda *_: [{"id": "m"}], log=restarted.log)
+        assert restarted.discover_all(backends[0])["success"]
+        assert set(json.loads((tmp_path / "log.discovery.json").read_text(
+            encoding="utf-8"))["backends"]) == {"alpha", "beta"}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_seed_stops_after_cleanup_failure(tmp_path, monkeypatch):
+    states = {"alpha": "stopped", "beta": "stopped"}
+    backends = [Backend(name=name, base_url="http://127.0.0.1:1",
+                        service_name=name, default=name == "alpha") for name in states]
+    cfg = Config(log_path=str(tmp_path / "log.jsonl"), backends=backends)
+    starts = []
+
+    def start(b):
+        starts.append(b.name)
+        states[b.name] = "running"
+        b.started_by_us = True
+
+    def fail_stop(b):
+        raise RuntimeError(f"cannot stop {b.name}")
+
+    monkeypatch.setattr(app_module, "service_state", lambda name: states[name])
+    monkeypatch.setattr(app_module, "ensure_started", start)
+    monkeypatch.setattr(app_module, "stop_backend", fail_stop)
+    wrap = Wrap(cfg)
+    wrap._discovery = discovery.DiscoveryService(
+        cfg, cfg.discovery, http_probe=lambda *_: [{"id": "m"}], log=wrap.log)
+    result = wrap.discover_all()
+    assert not result["success"]
+    assert starts == ["alpha"]
+    assert all("cleanup failed" in row["error"] for row in result["backends"])
+
+
+def test_seed_requires_persistence_and_admin_auth(tmp_path):
+    cfg = Config(log_path=str(tmp_path / "log.jsonl"), admin_auth=True,
+                 admin_token="secret", backends=[Backend(
+                     name="alpha", base_url="http://127.0.0.1:1",
+                     service_name="alpha", default=True)])
+    cfg.discovery.cache_persist = False
+    wrap = Wrap(cfg)
+    srv, port = test_wrap.serve(wrap)
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            assert test_wrap.status(conn, "POST", "/wrap/discover") == 401
+            conn.request("POST", "/wrap/discover",
+                         headers={"Authorization": "Bearer secret"})
+            response = conn.getresponse()
+            payload = json.loads(response.read())
+            assert response.status == 503
+            assert "disabled" in payload["error"]
+        finally:
+            conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_seed_reports_and_recovers_from_cache_write_failure(tmp_path, monkeypatch):
+    b = Backend(name="alpha", base_url="http://127.0.0.1:1",
+                service_name="alpha", default=True)
+    cfg = Config(log_path=str(tmp_path / "log.jsonl"), backends=[b])
+    (tmp_path / "log.discovery.json").write_text("{broken", encoding="utf-8")
+    state = {"value": "stopped"}
+
+    def start(backend):
+        state["value"] = "running"
+        backend.started_by_us = True
+
+    def stop(backend):
+        state["value"] = "stopped"
+        backend.started_by_us = False
+
+    def fail_replace(*_):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(app_module, "service_state", lambda _: state["value"])
+    monkeypatch.setattr(app_module, "ensure_started", start)
+    monkeypatch.setattr(app_module, "stop_backend", stop)
+    wrap = Wrap(cfg)
+    wrap._discovery = discovery.DiscoveryService(
+        cfg, cfg.discovery, http_probe=lambda *_: [{"id": "m"}], log=wrap.log)
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery.os, "replace", fail_replace)
+        failed = wrap.discover_all()
+    assert not failed["success"]
+    assert "disk unavailable" in failed["cache_write_error"]
+    repaired = wrap.discover_all()
+    assert repaired["success"]
+    assert repaired["cache_write_error"] is None
+    assert repaired["cache_warning"] is None
+    assert json.loads((tmp_path / "log.discovery.json").read_text(
+        encoding="utf-8"))["backends"]["alpha"]["models"] == ["m"]
+
+
+def test_seed_refuses_a_second_concurrent_seed(tmp_path):
+    wrap = Wrap(Config(log_path=str(tmp_path / "log.jsonl"), backends=[Backend(
+        name="alpha", base_url="http://127.0.0.1:1", service_name="alpha",
+        default=True)]))
+    with wrap._seed_lock:
+        result = wrap.discover_all()
+    assert not result["success"]
+    assert "already in progress" in result["error"]
+
+
+def test_seed_includes_lmstudio_and_restores_its_server(tmp_path, monkeypatch):
+    client = tl.FakeClient(store=[tl.ls_record()], loaded=[])
+    driver = tl.FakeDriver()
+    cfg, wrap = lm_wrap(tmp_path, client, driver=driver, with_service=False)
+    monkeypatch.setattr(wrap, "ensure_available", lambda b: driver.server_up())
+    result = wrap.discover_all()
+    assert result["success"], result
+    assert result["backends"][0]["provenance"] == "live"
+    assert driver.calls == [("server", "start"), ("server", "stop")]
+    assert (tmp_path / "log.discovery.json").exists()
+
+
+def test_cross_backend_admission_refuses_running_and_unknown_engines(tmp_path, monkeypatch):
+    a = Backend(name="alpha", base_url="http://127.0.0.1:1",
+                service_name="alpha", default=True)
+    b = Backend(name="beta", base_url="http://127.0.0.1:2", service_name="beta")
+    wrap = Wrap(Config(log_path=str(tmp_path / "log.jsonl"), backends=[a, b]))
+    for state in ("running", "start_pending", "unknown"):
+        monkeypatch.setattr(app_module, "service_state", lambda name, state=state: state)
+        with pytest.raises(RuntimeError, match="beta"):
+            wrap._assert_exclusive(a)
+
+
+def test_concurrent_starts_cannot_start_two_backends(tmp_path, monkeypatch):
+    states = {"alpha": "stopped", "beta": "stopped"}
+    backends = [Backend(name=name, base_url="http://127.0.0.1:1", service_name=name)
+                for name in states]
+    wrap = Wrap(Config(log_path=str(tmp_path / "log.jsonl"), backends=backends))
+    entered, release = threading.Event(), threading.Event()
+    errors = []
+
+    def start(b):
+        states[b.name] = "running"
+        entered.set()
+        assert release.wait(5)
+
+    def run(b):
+        try:
+            wrap.start_managed(b)
+        except RuntimeError as e:
+            errors.append(str(e))
+
+    monkeypatch.setattr(app_module, "service_state", lambda name: states[name])
+    monkeypatch.setattr(app_module, "ensure_started", start)
+    first = threading.Thread(target=run, args=(backends[0],))
+    second = threading.Thread(target=run, args=(backends[1],))
+    first.start()
+    try:
+        assert entered.wait(5)
+        second.start()
+    finally:
+        release.set()
+        first.join(5)
+        if second.ident is not None:
+            second.join(5)
+    assert states == {"alpha": "running", "beta": "stopped"}
+    assert len(errors) == 1 and "alpha" in errors[0]
+
+
+def test_proxy_refuses_a_second_running_backend(tmp_path):
+    a = FakeBackend("alpha", ["m1"], default=True)
+    b = FakeBackend("beta", ["m2"])
+    cfg = Config(log_path=str(tmp_path / "log.jsonl"),
+                 backends=[a.backend(), b.backend()])
+    srv, port = test_wrap.serve(Wrap(cfg))
+    try:
+        status, response = chat(port, "alpha/m1")
+        assert status == 502 and "beta" in response["error"]
+        assert a.chat_requests == b.chat_requests == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        a.shutdown()
+        b.shutdown()
+
+
+def test_cross_backend_admission_refuses_foreign_lmstudio_models(tmp_path, monkeypatch):
+    client = tl.FakeClient(store=[tl.ls_record()],
+                           loaded=[tl.ps_record(identifier="gui")])
+    cfg, wrap = lm_wrap(tmp_path, client)
+    monkeypatch.setattr(app_module, "service_state", lambda name: "stopped")
+    with pytest.raises(RuntimeError, match="LM Studio model"):
+        wrap._assert_exclusive(cfg.backends[0])
+
+
+def test_model_switch_waits_for_inflight_generation(tmp_path):
+    cfg, wrap = lm_wrap(tmp_path, tl.FakeClient(store=[tl.ls_record()]),
+                        with_service=False)
+    b = cfg.backends[0]
+    b.in_flight = 1
+    wrap._active_models[b.name] = MODEL
+    with pytest.raises(RuntimeError, match="cannot switch"):
+        wrap._assert_exclusive(b, "different")
+
+
+def test_persisted_live_catalog_survives_a_cold_restart(tmp_path):
+    """A successful enumeration is restored stale and is answerable without a start."""
+    cache_path = tmp_path / "discovery.json"
+    a = FakeBackend("alpha", ["m1"], default=True)
+    cfg = Config(listen_port=0, log_path=str(tmp_path / "log.jsonl"),
+                 backends=[a.backend()])
+    cfg.discovery = settings_from_config({
+        "ttl_s": 5.0,
+        "timeout_s": 0.5,
+        "cache_path": str(cache_path),
+    })
+    wrap = Wrap(cfg)
+    srv, port = test_wrap.serve(wrap)
+    try:
+        assert models_at(port)[1]["data"][0]["id"] == "alpha/m1"
+        assert cache_path.exists()
+        saved = json.loads(cache_path.read_text(encoding="utf-8"))
+        assert saved["version"] == 1
+        assert saved["backends"]["alpha"]["models"] == ["m1"]
+        assert "metadata" not in cache_path.read_text(encoding="utf-8")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        a.shutdown()
+        wrap._reaper_stop.set()
+
+    restarted = Config(listen_port=0, log_path=str(tmp_path / "restart.jsonl"),
+                       backends=[a.backend()])
+    restarted.discovery = settings_from_config({
+        "ttl_s": 5.0,
+        "timeout_s": 0.5,
+        "cache_path": str(cache_path),
+    })
+    restart_wrap = Wrap(restarted)
+    catalog = restart_wrap.model_index().catalogs["alpha"]
+    assert catalog.provenance == "stale"
+    assert catalog.cache == "restored"
+    assert [m.public_id for m in catalog.models] == ["alpha/m1"]
+    assert catalog.age_s() is not None
+    assert catalog.started_for_discovery is False
+
+
+def test_restored_catalog_serves_without_probe_or_start_until_refresh(tmp_path):
+    cache_path = tmp_path / "discovery.json"
+    cache_path.write_text(json.dumps({
+        "version": 1,
+        "backends": {"alpha": {"namespace": "alpha", "source": "api",
+                               "fetched_at": time.time() - 100, "models": ["old"]}},
+    }), encoding="utf-8")
+    b = Backend(name="alpha", base_url="http://127.0.0.1:1",
+                service_name="alpha", default=True, discovery_start_backend=True)
+    cfg = Config(log_path=str(tmp_path / "log.jsonl"), backends=[b])
+    cfg.discovery.cache_path = str(cache_path)
+    calls = []
+
+    def probe(*args):
+        calls.append("probe")
+        raise discovery.DiscoveryError("offline")
+
+    service = discovery.DiscoveryService(
+        cfg, cfg.discovery, http_probe=probe, start=lambda _: calls.append("start"))
+    index = service.index()
+    assert index.catalogs["alpha"].provenance == "stale"
+    assert index.resolve("alpha/new").backend.name == "alpha"
+    assert calls == []
+    assert service.catalog(b, refresh=True, allow_start=False).provenance == "stale"
+    assert calls == ["probe"]
+
+
+def test_persisted_catalog_does_not_outlive_a_live_answer(tmp_path):
+    """A live catalog replaces restored rows rather than merging with them."""
+    cache_path = tmp_path / "discovery.json"
+    a = FakeBackend("alpha", ["old"], default=True)
+    cfg = Config(listen_port=0, log_path=str(tmp_path / "log.jsonl"),
+                 backends=[a.backend()])
+    cfg.discovery = settings_from_config({"cache_path": str(cache_path)})
+    wrap = Wrap(cfg)
+    _ = wrap.model_index(refresh=True)
+    a.models = ["new"]
+    live = wrap.model_index(refresh=True).catalogs["alpha"]
+    assert live.provenance == "live"
+    assert [m.native_id for m in live.models] == ["new"]
+
+    restarted = Config(listen_port=0, log_path=str(tmp_path / "restart.jsonl"),
+                       backends=[a.backend()])
+    restarted.discovery = settings_from_config({"cache_path": str(cache_path)})
+    restart_wrap = Wrap(restarted)
+    catalog = restart_wrap.model_index(refresh=True).catalogs["alpha"]
+    assert catalog.provenance == "live"
+    assert [m.native_id for m in catalog.models] == ["new"]
+    try:
+        restart_wrap.model_index().resolve("alpha/old")
+        assert False, "a live catalog that no longer contains old must refuse it"
+    except ModelError:
+        pass
+
+
+def test_corrupt_persisted_catalog_degrades_to_config(tmp_path):
+    """A truncated state file is absent, warned, and never trusted."""
+    cache_path = tmp_path / "discovery.json"
+    cache_path.write_text("{truncated", encoding="utf-8")
+    a = FakeBackend("alpha", [], declared=["configured-m1"], default=True,
+                    fail_list=True)
+    cfg = Config(listen_port=0, log_path=str(tmp_path / "log.jsonl"),
+                 backends=[a.backend()])
+    cfg.discovery = settings_from_config({"cache_path": str(cache_path)})
+    wrap = Wrap(cfg)
+    index = wrap.model_index(refresh=True)
+    catalog = index.catalogs["alpha"]
+    assert catalog.provenance == "configured"
+    assert [m.native_id for m in catalog.models] == ["configured-m1"]
+    assert "could not read" in index.cache_warning
+    management = discovery.report(index)
+    assert management["cache_warning"] == index.cache_warning
+
+
+def test_failed_and_configured_catalogs_are_never_persisted(tmp_path):
+    """Only an adapter that answered can contribute rows to disk."""
+    cache_path = tmp_path / "discovery.json"
+    failed = FakeBackend("failed", ["m1"], discovery="api", fail_list=True)
+    configured = FakeBackend("configured", [], declared=["m2"],
+                             discovery="configured")
+    off = FakeBackend("off", [], discovery="off")
+    cfg = Config(listen_port=0, log_path=str(tmp_path / "log.jsonl"),
+                 backends=[failed.backend(), configured.backend(), off.backend()])
+    cfg.discovery = settings_from_config({"cache_path": str(cache_path)})
+    wrap = Wrap(cfg)
+    wrap.model_index(refresh=True)
+    assert not cache_path.exists()
+
+
+def test_persistence_can_be_disabled(tmp_path):
+    """cache_persist=false neither loads nor creates a snapshot."""
+    cache_path = tmp_path / "discovery.json"
+    cache_path.write_text(json.dumps({
+        "version": 1,
+        "backends": {
+            "alpha": {
+                "namespace": "alpha",
+                "source": "api",
+                "endpoint": "http://example/v1/models",
+                "fetched_at": time.time(),
+                "models": ["restored-m1"],
+            }
+        }
+    }), encoding="utf-8")
+    a = FakeBackend("alpha", [], declared=["configured-m1"], default=True,
+                    fail_list=True)
+    cfg = Config(listen_port=0, log_path=str(tmp_path / "log.jsonl"),
+                 backends=[a.backend()])
+    cfg.discovery = settings_from_config({
+        "cache_persist": False,
+        "cache_path": str(cache_path),
+    })
+    wrap = Wrap(cfg)
+    catalog = wrap.model_index().catalogs["alpha"]
+    assert catalog.provenance == "configured"
+    assert [m.native_id for m in catalog.models] == ["configured-m1"]
 
 
 def test_discovery_never_loads_a_model_to_prove_it_exists(tmp_path):
