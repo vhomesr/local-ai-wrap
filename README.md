@@ -20,7 +20,11 @@ now uses QAT MTP drafting and 128K context, verified with a 130,940-token prompt
 The router loads at most one target model, and the wrapper stops the router
 and model after ten idle minutes.
 
-The current evaluation is **Gemma E4B only**: whether QAT MTP drafting adds a
+Gemma E2B uses an F16 MTP head and unquantized F16 KV caches with Flash Attention
+on. Four concurrent serving slots retain **128K context each** (512K total
+allocation), verified with four simultaneous 130,941-token requests.
+
+The bilingual quality evaluation remains **Gemma E4B only**: whether QAT MTP drafting adds a
 Spanish quality penalty relative to drafting off and the equivalent English
 baseline. The initial 96-response battery found no quality loss on its six matched
 task pairs; this small corpus does not establish general Spanish quality parity.
@@ -184,3 +188,44 @@ Remove-Item Env:\LLAMA_GEMMA_QUALITY
 
 Reports, native logs and generated presets are retained in per-run directories
 under `testing/output/`, which is gitignored.
+
+### Canonical performance scripts
+
+Use the checked-in [benchmark script](testing/benchmark_llamacpp.py) for decode comparisons and
+context/concurrency stress runs, not inline shell/Python snippets:
+
+```powershell
+# Same English prompt and 384-token output limit, three repetitions per model.
+uv run --locked python testing\benchmark_llamacpp.py --model gemma-4-e2b-it --workload decode --language en --concurrency 1 --repeats 3 --expect-draft-depth 2
+uv run --locked python testing\benchmark_llamacpp.py --model gemma-4-e4b-it --workload decode --language en --concurrency 1 --repeats 3 --expect-draft-depth 2
+
+# Spanish decode: use the same command with --language es.
+# Four independent near-full contexts; E2B must already have four native slots.
+uv run --locked python testing\benchmark_llamacpp.py --model gemma-4-e2b-it --workload context --concurrency 4 --filler-repeats 130900 --repeats 1 --expect-draft-depth 2
+
+# Read previous measurements only: no HTTP requests, GPU activity or new tests.
+uv run --locked python testing\benchmark_llamacpp.py --summarize testing\output\gemma-e2b-tuning\depth-2.json
+uv run --locked python testing\benchmark_llamacpp.py --summarize testing\output\gemma-e2b-tuning\four-slot-full-context.json
+```
+
+Commands with `--model` are explicit live runs; execute only with no competing
+engine or request.
+They use the running wrapper and never edit presets, stop processes or install
+anything. `--concurrency` controls clients, not native slot configuration.
+The script refuses more clients than available slots and checks the requested
+draft depth rather than silently changing it. Change a preset explicitly before
+comparing another depth; recorded native arguments are the source of truth.
+The current E2B preset still allocates four native slots when client concurrency
+is one; E4B allocates one. These commands do not recreate the historical
+single-slot E2B configuration or silently alter the production preset.
+
+Each run writes a unique gitignored `testing/output/<model>-<workload>-*/report.json`
+with the script hash, inputs, seed/sampling, warmup, actual native arguments and
+slots, raw responses/timings, per-request PP/TG/acceptance, GPU snapshots and
+median summary. Short context-test completions are explicitly excluded from
+sustained TG summaries. Keep native context, slots, cache types, FA and batching
+matched when isolating a variable; comparing our two deployment presets is an
+operating-configuration comparison, not a model-size-only benchmark.
+
+[The quality battery](tests/test_llamacpp_quality.py) remains the canonical bilingual **quality**
+battery. Performance scripts do not substitute for its reference-answer scoring.

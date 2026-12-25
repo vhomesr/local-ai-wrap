@@ -71,8 +71,9 @@ wrapper configuration.
 **Import result: partial.** Three models' saved load overrides were translated.
 The other enabled language-model presets initially inherited the global LM Studio
 context of 8192 but have no imported model-specific runtime settings. Gemma E4B
-now has explicit deployment tuning described below, not imported overrides. Nomic's explicit
-2048 context is derived from its reported model limit, not a saved override.
+and E2B now have explicit deployment tuning described below, not imported
+overrides. Nomic's explicit 2048 context is derived from its reported model
+limit, not a saved override.
 Paths, projectors, architecture, quantization and capabilities are catalog
 metadata and must not be counted as runtime-settings imports.
 
@@ -80,9 +81,9 @@ metadata and must not be counted as runtime-settings imports.
 returned by both `lms ls --json` and `GET /api/v1/models` at the initial import,
 reconciled with 25 GGUF files in the common cache (9 projectors and 16 other files,
 including duplicates and shards). Subsequent Gemma E4B tuning downloaded two
-additional verified files. It contains eleven enabled presets: ten language models
-and the existing bundled Nomic embedding model, which is outside the common
-cache. No model files are copied. It imports LM Studio's
+additional verified files; E2B tuning added an F16 MTP head. It contains eleven
+enabled presets: ten language models and the existing bundled Nomic embedding
+model, which is outside the common cache. No model files are copied. It imports LM Studio's
 global custom context of 8192 and the saved per-model overrides:
 
 | Model | Saved context | Other imported values |
@@ -130,8 +131,9 @@ the empty draft-model setting are identified in INI comments.
 
 Separate deployment policy pins one slot, `device = CUDA0`, full GPU weight
 offload, `fit = off`, and `load-on-startup = false`; these are not claimed as
-LM Studio imports. Qwen3.6's saved zero-layer override is intentional CPU weight
-placement, not fallback. Large all-GPU presets may fail to fit and must not
+LM Studio imports. E2B explicitly overrides the one-slot default with four
+128K slots, as verified below. Qwen3.6's saved zero-layer override is intentional
+CPU weight placement, not fallback. Large all-GPU presets may fail to fit and must not
 silently change placement or context. llama.cpp can pad a requested context to
 its native alignment (the two imported near-64K contexts report 65536).
 
@@ -204,6 +206,110 @@ Sources: [E4B QAT model card](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-
 [E4B MTP guidance](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF/blob/main/MTP/README.md),
 [QAT settings](https://unsloth.ai/docs/models/gemma-4/qat),
 and [b13688 KV constraints](https://github.com/ggml-org/llama.cpp/blob/b13688/src/llama-context.cpp).
+
+### Gemma E2B quality-first tuning and four-slot serving
+
+Applied and live-tested on 2026-12-25. The existing Google
+`gemma-4-E2B_q4_0-it.gguf` is unchanged, and the preset remains text-only:
+its optional projector was not silently enabled.
+
+Downloaded `MTP/mtp-gemma-4-E2B-it-F16.gguf` from Unsloth revision
+`66a399f68ddd113b06dff02fca9523e55465d11d` into the common cache, without copying
+the main model. Verified length **170212672 bytes**, SHA-256
+`015b3985f671ec9a204dda18175618c0344dd59bc95dd33e2add34910842ab38`.
+
+- Dedicated E2B QAT MTP head in F16; `spec-type = draft-mtp`, draft depth 2,
+  main and draft GPU layers `all`, `fit = off`.
+- **FA on**, following the [E2B-specific MTP card](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF/blob/66a399f68ddd113b06dff02fca9523e55465d11d/MTP/README.md).
+  Do not inherit E4B's FA-off workaround: E2B FA-on drafting was tested successfully.
+- K and V caches both **F16**, avoiding E4B's K-cache quantization trade-off.
+  The higher-precision drafter does not by itself promise better final answers:
+  the target still verifies drafted tokens, and the main weights remain Q4_0.
+- Logical batch 512, physical batch 256, draft physical batch 64.
+  Sampling defaults temperature 1.0, top-p 0.95, top-k 64; thinking unchanged.
+- **`parallel = 4`, `ctx-size = 524288`**: four independent **131072-token**
+  slots, not a single 512K prompt. The router still loads at most one target.
+  Four slots share the target weights and GPU; per-request speed is not guaranteed
+  to equal single-request speed.
+
+Single-slot tests before enabling concurrency returned `107` for matched English
+and Spanish arithmetic prompts, with thinking enabled. A 130938-token prompt
+returned `4`. Identical 384-token greedy output benchmarks, three runs per
+language/depth with thinking disabled, selected depth 2:
+
+| Language | Depth 2 median decode tok/s | Depth 4 median decode tok/s |
+| --- | ---: | ---: |
+| English | 200.12 | 167.51 |
+| Spanish | 184.75 | 172.99 |
+
+The final four-slot stress test observed **four simultaneously active native
+slots**. Four concurrent requests each contained **130941 prompt tokens** and
+returned the distinct correct answers `4`, `5`, `6` and `7`, finishing normally
+with MTP enabled. Native `/slots` confirmed 131072 context per slot. Logs
+confirmed FA enabled, 36/36 target layers and 5/5 draft layers offloaded, and
+approximately **3108 MiB of GPU KV buffers**.
+
+Saved measurements from that final run, without rerunning inference:
+
+| Request | Answer | Prompt tokens | Output tokens | PP tok/s | TG tok/s | Accepted/generated |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | 130941 | 2 | 2429.43 | 15.55 | 0/2 |
+| 2 | 5 | 130941 | 2 | 4862.63 | 8.63 | 0/2 |
+| 3 | 6 | 130941 | 2 | 2402.96 | 39.98 | 0/2 |
+| 4 | 7 | 130941 | 2 | 4743.53 | 16.44 | 0/2 |
+
+These are native per-request timings, not aggregate concurrent throughput.
+The two-token answers demonstrate capacity and independent responses, not
+sustained decode speed or representative draft acceptance.
+
+Observed GPU use after the four-request test was **6254 MiB**, with **1771 MiB
+free**, including desktop usage. This is tested-workload headroom, not a guarantee
+against unrelated GPU allocations. The wrapper's 600-second idle cleanup and
+one-target residency limit are unchanged. E4B's settings remain unchanged.
+
+Reports, captured native settings and final logs are retained in gitignored
+`testing/output/gemma-e2b-tuning/`. These capacity and speed tests do not establish
+E2B Spanish quality parity or ASR support; the bilingual quality battery below
+still evaluates E4B only.
+
+### Canonical performance battery and comparison discipline
+
+The checked-in [benchmark script](../testing/benchmark_llamacpp.py) supersedes
+the earlier ad hoc inline scripts for decode, filled-context and concurrency
+measurements. Commands and output schema are documented in
+[README](../README.md#canonical-performance-scripts). The existing
+[quality battery](../tests/test_llamacpp_quality.py) remains canonical for bilingual
+reference-answer evaluation. Do not report performance acceptance as quality.
+
+Historical **single-slot, 384-token English greedy** medians at draft depth 2
+were **200.12 tok/s for E2B** versus **155.68 tok/s for E4B**: E2B was about
+**28.5% faster**, not slower. This compares our operating configurations:
+E2B used FA on, F16 KV and ubatch 256; E4B used FA off, q8_0 K/f16 V and ubatch 64.
+It does not isolate model size. The E2B Spanish depth-2 median was 184.75 tok/s;
+there is no equivalent historical E4B Spanish decode row to compare directly.
+
+The later four-slot E2B capacity run generated only two tokens per request.
+Its TG values (15.55, 8.63, 39.98 and 16.44 tok/s) and 0/2 draft acceptance per
+request are not sustained-generation measurements and must not be compared
+against the 384-token decode medians.
+
+Canonical reports retain workload, script hash, inputs, explicit sampling,
+effective native settings, configured and observed concurrency, full responses,
+raw timings and GPU snapshots under gitignored `testing/output/`.
+Decode runs require at least 128 output tokens per response; context runs retain
+raw TG/acceptance but mark short outputs as unrepresentative and omit them from
+sustained TG summaries. Client concurrency does not reconfigure server slots.
+With the current presets, an E2B decode run at client concurrency one still has
+four native slots allocated, whereas E4B has one. Reproducing the historical
+single-slot E2B speed measurement requires an explicit preset change.
+Warmup is recorded separately, and reports record failures rather than presenting
+inadequate or failed samples as successful benchmarks.
+
+The canonical performance script was added after the historical measurements;
+lint, CLI help, Pylance diagnostics and read-only summarization of the saved E2B
+reports passed. It has not yet been executed against the GPU. No new live tests
+were run while adopting these scripts. Historical raw reports remain local and
+gitignored; the script and documented protocol are committed, not generated outputs.
 
 ### Gemma E4B Spanish versus English quality evaluation
 

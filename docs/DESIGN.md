@@ -45,6 +45,8 @@ heavy inference services run only while in demand.
   Presets disable startup loading. The local 600-second idle timeout stops the
   router and its model; clients use the wrapper for activity accounting.
   A command exiting before readiness reports its exit code immediately.
+  E2B's local preset supports four simultaneous requests to that same target,
+  with 524288 total context retaining 131072 per slot; E4B remains one slot.
 - **Drafting acceptance is not answer quality.** The current evaluation scope
   is Gemma E4B, comparing Spanish and English with MTP on and off while keeping
   target weights, KV precision and other settings fixed. Quantized draft weights
@@ -52,6 +54,14 @@ heavy inference services run only while in demand.
   tests do not establish Spanish quality parity. The initial 96-response bilingual
   battery found no quality loss on six matched task pairs, not general parity;
   see [LLAMACPP.md](LLAMACPP.md#gemma-e4b-spanish-versus-english-quality-evaluation).
+- **Canonical benchmark artifacts.** Use the checked-in
+  [performance script](../testing/benchmark_llamacpp.py) for decode and
+  context/concurrency runs, and the separate
+  [E4B bilingual quality battery](../tests/test_llamacpp_quality.py) for scoring.
+  Generated reports, logs and presets belong under gitignored `testing/output/`.
+  Performance reports preserve effective native settings and raw timings;
+  client concurrency does not change configured slots. Two-token capacity
+  answers are not sustained decode or draft-acceptance evidence.
 - **Backends are config, not code.** Each `[[backends]]` entry: name,
   `base_url`, health path, and either `service_name` (Windows service,
   controlled via `sc.exe`) or `command` (argv list, spawned/terminated).
