@@ -4,7 +4,8 @@ The consumer discovery contract, its config schema and its acceptance tests are
 in [DISCOVERY_PROXY.md](DISCOVERY_PROXY.md); LM Studio's owned-versus-observed
 boundary is in [LMSTUDIO.md](LMSTUDIO.md).
 The standalone engine deployment policy and verification gates are in
-[LLAMACPP.md](LLAMACPP.md); that deployment is planned, not installed.
+[LLAMACPP.md](LLAMACPP.md). Its binaries and app-local CUDA runtime are installed;
+settings import is partial, and inference and wrapper integration remain unverified.
 
 Thin front-end/passthrough in front of local inference services
 (PolyStrata, Strata, llama.cpp, ...). One always-on lightweight service;

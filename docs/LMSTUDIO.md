@@ -8,9 +8,12 @@ development box; `lms.exe` CLI commit `8099d2a`.
 
 ## Separate llama.cpp deployment
 
-[LLAMACPP.md](LLAMACPP.md) records the planned standalone engine. It will share
+[LLAMACPP.md](LLAMACPP.md) records the installed standalone binaries and the
+pending wrapper integration. `C:\Software\llama.cpp\models.ini` references
 the existing GGUF cache rooted at `C:\Software\LMStudio`, including nested
 `models` directories, without copying, moving or modifying model files.
+Settings import is partial: only three models have imported saved runtime
+overrides; enumerated model metadata is not a complete runtime configuration.
 It will not replace LM Studio's supervisor, engine packs or settings.
 The wrapper will manage the standalone process through its existing command
 backend lifecycle and admission checks; explicit llama.cpp requests must fail

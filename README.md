@@ -8,8 +8,13 @@ when the backend reports them.
 
 Python 3.11+ stdlib only. Design decisions: [docs/DESIGN.md](docs/DESIGN.md).
 Consumer discovery contract: [docs/DISCOVERY_PROXY.md](docs/DISCOVERY_PROXY.md).
-Standalone llama.cpp deployment plan and acceptance gates:
+Standalone llama.cpp installation status, settings-import limits and acceptance gates:
 [docs/LLAMACPP.md](docs/LLAMACPP.md).
+
+The CUDA 13.5 runtime and llama.cpp b13688 binaries are installed and verified.
+Local presets are in `C:\Software\llama.cpp\models.ini`, outside this repository.
+Only three models' saved runtime overrides were imported; complete settings
+parity, model inference and wrapper integration have not been verified.
 
 ## Quick start (Windows)
 

@@ -1,7 +1,11 @@
 # Standalone llama.cpp deployment
 
-Status: planned. Research and hardware inventory completed on 2026-12-24;
-the engine and CUDA upgrade have not been installed.
+Status: binaries and CUDA runtime installed and verified on 2026-12-24.
+Driver 621.47 reports CUDA 13.5 support; llama.cpp b13688 (commit 29bf7a1b2)
+detects the RTX 3060 Ti through CUDA. Both release archive hashes were verified.
+No new development toolkit was installed. Settings import is partial, not
+complete per-model parity. Model inference and wrapper integration remain
+unverified.
 
 ## Objective and policy
 
@@ -9,8 +13,9 @@ Install an independent CUDA-accelerated llama.cpp engine under
 `C:\Software\llama.cpp`, reuse the common GGUF cache in place, and manage the
 engine through the existing wrapper.
 
-- Upgrade to the latest official CUDA release available at deployment time,
-  then pin its exact package and component versions.
+- Use the latest compatible NVIDIA driver and matching app-local CUDA runtime,
+  then pin their exact versions and package hashes. Prebuilt llama.cpp does not
+  require a CUDA development toolkit, Visual Studio, CMake or Nsight.
 - Resolve today's latest official llama.cpp release at deployment commencement,
   then freeze its tag, source commit, archives and hashes.
 - No downgrade, silent CPU fallback, alternate-engine routing after failure,
@@ -24,7 +29,7 @@ This is a deployment policy, not a claim that the wrapper's existing generic
 `discovery = "auto"` or plain-model default routing has been removed.
 The new backend will use explicit namespaced routing and API discovery.
 
-## Inventory and candidate pins
+## Initial inventory and research history
 
 | Item | Verified observation |
 | --- | --- |
@@ -41,21 +46,97 @@ The new backend will use explicit namespaced routing and API discovery.
 | Proposed engine endpoint | `127.0.0.1:8082`, free during inventory |
 
 Research identified **CUDA 13.5 Update 1** (nvcc 13.5.79, cudart 13.5.76).
-The corresponding driver branch is R620; resolve the actual latest Windows
-driver supporting the RTX 3060 Ti before installation. CUDA and the display
-driver are separate packages; the CUDA 13.5 Windows installer does not bundle
-the driver. Installer identity and compatibility remain verification gates.
+The corresponding driver branch is R620; the subsequently installed driver
+is 621.47. CUDA and the display driver are separate packages. The prebuilt
+engine uses app-local runtime DLLs; no new toolkit/compiler was installed.
 
-The latest llama.cpp release observed was **b13685**, source commit
+Initial research observed llama.cpp **b13685**, source commit
 `5f85959287ca8e7e9bdeff2b03508be33e384010`. Its CUDA 13.5 runtime archive was
-published, but its Windows x64 CUDA engine archive was not yet available.
-Wait for the matching package or make an explicit same-commit source-build
-decision; do not substitute an older release. Recheck at deployment start
-because release publication is still moving.
+published, but its Windows x64 CUDA engine archive was not yet available then.
+The later b13688 release supplied the matching Windows CUDA 13.5 engine package
+and was installed instead. This was a newer release, not an older-version fallback.
 
-These are candidate pins, not an installed-version manifest.
+These historical candidate pins were superseded by the verified b13688
+installation reported above; they are not an installed-version manifest.
 
 ## Deployment sequence
+
+### Imported model presets
+
+**Configuration location:** `C:\Software\llama.cpp\models.ini`. This is a local
+deployment file outside the Git repository; the documentation does not install
+or activate it in the wrapper.
+
+**Import result: partial.** Three models' saved load overrides were translated.
+The other enabled language-model presets inherit the global LM Studio context
+of 8192 but have no imported model-specific runtime settings. Nomic's explicit
+2048 context is derived from its reported model limit, not a saved override.
+Paths, projectors, architecture, quantization and capabilities are catalog
+metadata and must not be counted as runtime-settings imports.
+
+`C:\Software\llama.cpp\models.ini` accounts for all 15 model/artifact entries
+returned by both `lms ls --json` and `GET /api/v1/models`, reconciled with the
+25 GGUF files in the common cache (9 projectors and 16 other files, including
+duplicates and shards). It contains eleven enabled presets: ten language models
+and the existing bundled Nomic embedding model, which is outside the common
+cache. No model files are copied. It imports LM Studio's
+global custom context of 8192 and the saved per-model overrides:
+
+| Model | Saved context | Other imported values |
+| --- | --- | --- |
+| Qwen2.5-Coder-3B | 32768 | No other saved load override |
+| Qwen3.6-35B-A3B | 65535 | One slot; zero GPU weight layers |
+| Muse Glimmer 1.5-30B | 65530 | One slot; speculative decoding disabled; draft max/min 3/0 |
+
+Not imported: Qwen3.6's extension-specific thinking controls and Muse Glimmer's
+draft continuation probability. GPU selection/full offload, one-slot defaults,
+disabled fitting and disabled startup loading were added as deployment policy,
+not copied from LM Studio. Complete per-model settings parity is not established.
+
+Sources include both REST and CLI catalogs, `lms ps --json`, `settings.json`,
+all `.internal\user-concrete-model-default-config` files, the model index, and
+a recursive model-folder configuration scan. Only three model files contain
+saved load overrides; there are no saved batch, flash-attention, KV type/offload,
+thread, RoPE or mmap overrides in those sources. The inspected model-folder JSON
+files describe architecture/preparation, not additional LM Studio load settings.
+There are no saved config presets referenced by the override files.
+
+Every catalog entry's architecture, quantization, context limit and capabilities
+is documented in the INI. These are model properties, not invented runtime keys.
+Duplicate Qwen3.6 aliases share one real-file preset. Qwen4-UD is included because
+`qwen4exp` is registered in b13688's upstream architecture table.
+
+Three entries are explicitly disabled and documented: Voxtral's
+`voxtral_realtime` architecture and PLE's `strata-ple` architecture are absent
+from that table, and Compact has two conflicting file paths with no selected
+canonical copy. PLE also has conflicting paths. The standalone Gemma E2B `clip`
+projector is an artifact, not a generative preset. Gemma E2B remains text-only
+because LM Studio reports no attached projector; the companion file is noted
+but not silently enabled.
+
+The REST server was initially stopped, started only to read catalogs, and
+restored to stopped without loading models. All API `loaded_instances` lists
+and `lms ps` were empty, so effective runtime configurations were unavailable.
+Unloaded model metadata cannot establish batch/flash/KV settings. No GUI is used.
+
+No explicit per-model sampling overrides were saved in the inspected files.
+Extension-specific thinking fields (both saved as false for Qwen3.6) and draft
+continuation probability (saved as zero for Muse Glimmer) are not translated
+without a verified equivalent. All saved speculative decoder switches and
+the empty draft-model setting are identified in INI comments.
+
+Separate deployment policy pins one slot, `device = CUDA0`, full GPU weight
+offload, `fit = off`, and `load-on-startup = false`; these are not claimed as
+LM Studio imports. Qwen3.6's saved zero-layer override is intentional CPU weight
+placement, not fallback. Large all-GPU presets may fail to fit and must not
+silently change placement or context. llama.cpp can pad a requested context to
+its native alignment (the two imported near-64K contexts report 65536).
+
+The preset catalog was checked with the installed router: all eleven entries were
+listed as unloaded, and all referenced files exist. This does not establish
+architecture/load support or inference success. The temporary validation server
+was stopped; router mode is not enabled in the wrapper, whose direct-process
+cleanup must be extended and verified before managing router children.
 
 ### 1. Freeze and verify packages
 
@@ -68,11 +149,11 @@ Missing assets or mismatched identities block installation.
 ### 2. Upgrade CUDA
 
 Establish elevation and reboot requirements, and schedule the driver change
-for this shared desktop. Install the selected official driver and latest
-toolkit. Leave the existing CUDA installation intact for other applications;
+for this shared desktop. Install the selected official driver and matching
+app-local CUDA runtime. Leave the existing toolkit intact for other applications;
 it is not an eligible runtime fallback for this deployment.
 
-Verify installer results, exact driver and nvcc versions, GPU identity and
+Verify installer results, exact driver and runtime versions, GPU identity and
 compute capability, then run a CUDA compute smoke test. A failed test or
 pending required reboot blocks engine deployment.
 
