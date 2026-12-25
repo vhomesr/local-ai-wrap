@@ -20,6 +20,13 @@ now uses QAT MTP drafting and 128K context, verified with a 130,940-token prompt
 The router loads at most one target model, and the wrapper stops the router
 and model after ten idle minutes.
 
+The current evaluation is **Gemma E4B only**: whether QAT MTP drafting adds a
+Spanish quality penalty relative to drafting off and the equivalent English
+baseline. The initial 96-response battery found no quality loss on its six matched
+task pairs; this small corpus does not establish general Spanish quality parity.
+Acceptance and speed are not quality scores.
+See [the evaluation protocol](docs/LLAMACPP.md#gemma-e4b-spanish-versus-english-quality-evaluation).
+
 ## Quick start (Windows)
 
 ```powershell
@@ -164,3 +171,16 @@ python -m pytest tests -q
 uv run --with pytest python -m pytest tests -q
 uv run --with ruff ruff check .
 ```
+
+The Gemma E4B bilingual drafting battery is opt-in and loads real GPU models.
+Run only with production engines stopped; it uses isolated presets and a
+temporary wrapper without editing the production configuration:
+
+```powershell
+$env:LLAMA_GEMMA_QUALITY = "1"
+uv run --locked --group dev python -m pytest tests\test_llamacpp_quality.py -q -s
+Remove-Item Env:\LLAMA_GEMMA_QUALITY
+```
+
+Reports, native logs and generated presets are retained in per-run directories
+under `testing/output/`, which is gitignored.

@@ -9,3 +9,4 @@ local-ai-wrap.discovery.json
 .venv/
 .ruff_cache/
 .github/
+testing/output/

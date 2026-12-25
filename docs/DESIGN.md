@@ -45,6 +45,13 @@ heavy inference services run only while in demand.
   Presets disable startup loading. The local 600-second idle timeout stops the
   router and its model; clients use the wrapper for activity accounting.
   A command exiting before readiness reports its exit code immediately.
+- **Drafting acceptance is not answer quality.** The current evaluation scope
+  is Gemma E4B, comparing Spanish and English with MTP on and off while keeping
+  target weights, KV precision and other settings fixed. Quantized draft weights
+  and target/KV quantization are separate variables. Existing speed and capacity
+  tests do not establish Spanish quality parity. The initial 96-response bilingual
+  battery found no quality loss on six matched task pairs, not general parity;
+  see [LLAMACPP.md](LLAMACPP.md#gemma-e4b-spanish-versus-english-quality-evaluation).
 - **Backends are config, not code.** Each `[[backends]]` entry: name,
   `base_url`, health path, and either `service_name` (Windows service,
   controlled via `sc.exe`) or `command` (argv list, spawned/terminated).

@@ -205,6 +205,121 @@ Sources: [E4B QAT model card](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-
 [QAT settings](https://unsloth.ai/docs/models/gemma-4/qat),
 and [b13688 KV constraints](https://github.com/ggml-org/llama.cpp/blob/b13688/src/llama-context.cpp).
 
+### Gemma E4B Spanish versus English quality evaluation
+
+**Current scope: Gemma 4 E4B only. Initial battery completed on 2026-12-25.** The
+battery evaluates whether drafting introduces a quality penalty in Spanish,
+and whether that penalty is greater than in an equivalent English baseline.
+Other models, a general ubatch sweep and unrelated configuration trade-offs
+are outside this evaluation. The opt-in battery is implemented in
+`tests/test_llamacpp_quality.py`; normal pytest runs skip real model loads.
+Each run retains its JSON quality report, native logs and temporary presets
+in a separate gitignored `testing/output/gemma-e4b-quality-*` directory.
+Production presets are not edited. See [the test command](../README.md#tests).
+
+The [pinned model card](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF/blob/8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265/README.md)
+states that the target verifies every drafted token and that MTP does not change
+the output. Therefore an additional answer-quality penalty from quantizing the
+**drafter** is not expected by design: a worse draft should primarily reduce
+acceptance or speed. This publisher claim is not empirical proof of Spanish
+parity on our b13688 CUDA build. Numerical differences and implementation bugs
+remain possible and must not be dismissed.
+
+The main QAT weights and `q8_0` K cache have their own potential quality effects.
+Those are already present with drafting disabled. Comparing against a different
+target quantization, changing KV types, or enabling FA only for the non-MTP arm
+would confound the drafting comparison. This experiment cannot establish parity
+with an unquantized target.
+
+Run matched, independently evaluated English/Spanish prompts in these four arms:
+
+| Language | Drafting off | Drafting on |
+| --- | --- | --- |
+| English | `spec-type = none`, no draft model | Smart-Q4_0 E4B head, `draft-mtp`, depth 2 |
+| Spanish | `spec-type = none`, no draft model | Same head, `draft-mtp`, depth 2 |
+
+Keep b13688, the target file, F16 projector, context 131072, FA off, K `q8_0`,
+V `f16`, batch 512, ubatch 64, one slot, thinking mode and output budgets identical.
+Explicitly remove the draft-model argument in the off arm rather than relying
+on implicit type detection. Run one arm at a time without editing the production
+preset or sharing prompt caches between arms; record effective native arguments.
+
+1. **Greedy diagnostic:** use explicit per-request temperature 0, a fixed seed
+   and identical sampling settings. Verify the effective request temperature
+   rather than assuming the preset's temperature 1.0 overrides it. Compare
+   outputs within each language, including reasoning/final-answer separation,
+   token IDs where available, finish reason and truncation. A divergence warrants
+   investigation; it does not by itself prove a semantic quality regression.
+2. **Quality evaluation:** use matched tasks with known reference answers:
+   factual extraction, arithmetic, instruction following, translation and
+   Spanish grammar/accents. Score correctness, omissions, hallucinations and
+   language adherence with the same rubric. Compare Spanish on versus Spanish
+   off, not Spanish text versus English text verbatim. English and Spanish
+   should express equivalent tasks, with equivalent output-budget headroom.
+3. **Production sampling:** repeat paired runs over multiple recorded seeds
+   at temperature 1.0, top-p 0.95 and top-k 64, with all other sampler settings
+   explicit and identical. Exact stochastic text equality is not required;
+   report paired quality-score changes, variability and uncertainty.
+4. **Quantized-drafter isolation:** if an additional draft-quantization penalty
+   remains a concern, add the same E4B QAT head in Q8_0 as a secondary comparator,
+   with the target and KV unchanged. This artifact is not currently installed.
+   Do not substitute E2B or a differently quantized main target.
+
+Report each arm's task scores, failures, effective settings, prompt/completion
+tokens, pp/tg speed, accepted/generated draft tokens and GPU headroom separately.
+Acceptance is a performance diagnostic, not a quality score. A lower Spanish
+acceptance rate alone does not demonstrate worse Spanish answers.
+
+For a higher-is-better quality score, compute:
+
+- Spanish drafting effect: `Q(Spanish, MTP) - Q(Spanish, off)`.
+- English drafting effect: `Q(English, MTP) - Q(English, off)`.
+- Additional Spanish effect: Spanish drafting effect minus English drafting
+  effect; a negative result indicates a larger observed Spanish penalty.
+
+#### Initial bilingual battery results
+
+The live run produced **96 responses**: six matched task pairs, two languages,
+two drafting modes and four sampling conditions (greedy seed 11, plus temperature
+1.0 at seeds 11, 29 and 47). Both modes used b13688, the same QAT target and F16
+projector, 128K allocated context, FA off, K `q8_0`, V `f16`, batch 512 and
+ubatch 64. Thinking was explicitly disabled in every request; JSON-object output,
+top-p 0.95, top-k 64 and min-p 0 were fixed. Native logs verified that request
+temperatures 0 and 1 took precedence over preset defaults.
+
+| Arm | Reference-correct responses | Accepted/generated draft tokens |
+| --- | ---: | ---: |
+| English, off | 24/24 | Not applicable |
+| English, MTP | 24/24 | 268/304 (88.16%) |
+| Spanish, off | 24/24 | Not applicable |
+| Spanish, MTP | 24/24 | 274/328 (83.54%) |
+
+There were **no greedy output-text differences**, no truncated answers and no
+observed quality-score reduction in either language. The additional Spanish
+effect was zero. Spanish draft acceptance was lower, without a corresponding
+loss of correctness on these tasks. The smart-Q4_0 draft did not introduce an
+observed extra Spanish penalty versus drafting off in this battery.
+
+This is a small structured-answer smoke corpus: arithmetic, time extraction,
+missing-fact refusal, formatting instructions, one-word translation and spelling.
+Repeated seeds are not additional independent tasks. All arms hit the scoring
+ceiling, so the test has limited power to detect subtle regressions; it does not
+certify open-ended Spanish fluency, difficult reasoning, long-context quality,
+thinking-on behavior or ASR. A direct Q4-versus-Q8 drafter comparison was not run.
+
+The complete report and native logs are retained under
+`testing/output/gemma-e4b-quality-initial-run/`; this directory is gitignored.
+The initial run used external temporary paths, then all its report, native logs
+and generated presets were moved here. Captured native arguments preserve the
+actual original run paths for provenance. Subsequent runs write directly beneath
+`testing/output/`. Both test workers stopped afterward; the production wrapper
+remained responsive and its configuration was unchanged.
+
+Broader Spanish quality parity, a Q4-versus-Q8 drafter comparison and audio/ASR
+remain unverified. If voice is subsequently included, use matched audio fixtures
+with reference transcripts and report WER/CER; text-generation tests cannot
+certify ASR.
+
 ### 1. Freeze and verify packages
 
 Resolve official driver, CUDA installer, llama.cpp engine archive and matching
