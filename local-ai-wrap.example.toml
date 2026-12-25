@@ -64,11 +64,25 @@ models = ["strata-qwen4"]
 # Command backend example (no Windows service):
 # [[backends]]
 # name = "llamacpp"
-# command = ["C:\\Software\\llama.cpp\\llama-server.exe", "--port", "8082"]
+# command = [
+#     "C:\\Software\\llama.cpp\\bin\\b13688\\llama-server.exe",
+#     "--models-preset", "C:\\Software\\llama.cpp\\models.ini",
+#     "--models-max", "1",
+#     "--host", "127.0.0.1",
+#     "--port", "8082",
+#     "--metrics", "--no-webui",
+# ]
 # base_url = "http://127.0.0.1:8082"
 # health_path = "/health"
 # idle_timeout_s = 600
-# models = ["gemma-4-e2b"]
+# start_timeout_s = 180
+# discovery = "api"
+# discovery_start_backend = false
+# Windows command supervision owns the router and all model children.
+# The router lists presets without loading them; first inference loads on demand.
+# --models-max 1 queues model switches instead of keeping multiple models loaded.
+# idle_timeout_s = 600 stops the entire tree after 10 idle minutes, not mid-request.
+# Clients use namespaced IDs such as "llamacpp/qwen3-4b-instruct-2507".
 
 # --- LM Studio as a managed backend (docs/LMSTUDIO.md) ----------------------
 # A third kind of backend, for an engine whose lifecycle belongs to somebody

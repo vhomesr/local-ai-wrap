@@ -520,9 +520,11 @@ model listing. It starts configured backends one at a time as needed to seed
 their live catalogs, restores only lifecycle resources it started, and returns
 per-backend results. A conflict or failed cleanup prevents unsafe starts and
 is reported as a failure. It never explicitly loads a model solely to enumerate,
-but starting a command backend can itself load a model. For the planned
-single-model llama.cpp deployment, seed only while the engine is already running;
-keep `discovery_start_backend = false`. See [LLAMACPP.md](LLAMACPP.md).
+but starting a command backend can itself load a model. A single-model llama.cpp
+server must only be seeded while already running. The deployed router instead
+uses presets with `load-on-startup = false`, so explicit cold seeding can enumerate
+its eleven targets without loading them. Consumer listing still keeps
+`discovery_start_backend = false`. See [LLAMACPP.md](LLAMACPP.md).
 Use `POST /wrap/discover?backend=<name>` to seed one configured backend while
 retaining previously persisted entries for the others.
 

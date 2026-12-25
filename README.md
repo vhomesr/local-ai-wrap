@@ -14,7 +14,11 @@ Standalone llama.cpp installation status, settings-import limits and acceptance 
 The CUDA 13.5 runtime and llama.cpp b13688 binaries are installed and verified.
 Local presets are in `C:\Software\llama.cpp\models.ini`, outside this repository.
 Only three models' saved runtime overrides were imported; complete settings
-parity, model inference and wrapper integration have not been verified.
+parity is not established. Wrapper-managed inference is verified for Qwen3-4B,
+Qwen2.5-Coder-3B and Gemma 4 E4B (including streaming and vision). Gemma E4B
+now uses QAT MTP drafting and 128K context, verified with a 130,940-token prompt.
+The router loads at most one target model, and the wrapper stops the router
+and model after ten idle minutes.
 
 ## Quick start (Windows)
 

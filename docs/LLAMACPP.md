@@ -4,8 +4,9 @@ Status: binaries and CUDA runtime installed and verified on 2026-12-24.
 Driver 621.47 reports CUDA 13.5 support; llama.cpp b13688 (commit 29bf7a1b2)
 detects the RTX 3060 Ti through CUDA. Both release archive hashes were verified.
 No new development toolkit was installed. Settings import is partial, not
-complete per-model parity. Model inference and wrapper integration remain
-unverified.
+complete per-model parity. Wrapper-managed CUDA inference and concurrent
+requests for two different models were verified on 2026-12-25. The router keeps
+at most one model loaded and the wrapper unloads its entire process tree on idle.
 
 ## Objective and policy
 
@@ -64,20 +65,22 @@ installation reported above; they are not an installed-version manifest.
 ### Imported model presets
 
 **Configuration location:** `C:\Software\llama.cpp\models.ini`. This is a local
-deployment file outside the Git repository; the documentation does not install
-or activate it in the wrapper.
+deployment file outside the Git repository, referenced by the active local
+wrapper configuration.
 
 **Import result: partial.** Three models' saved load overrides were translated.
-The other enabled language-model presets inherit the global LM Studio context
-of 8192 but have no imported model-specific runtime settings. Nomic's explicit
+The other enabled language-model presets initially inherited the global LM Studio
+context of 8192 but have no imported model-specific runtime settings. Gemma E4B
+now has explicit deployment tuning described below, not imported overrides. Nomic's explicit
 2048 context is derived from its reported model limit, not a saved override.
 Paths, projectors, architecture, quantization and capabilities are catalog
 metadata and must not be counted as runtime-settings imports.
 
 `C:\Software\llama.cpp\models.ini` accounts for all 15 model/artifact entries
-returned by both `lms ls --json` and `GET /api/v1/models`, reconciled with the
-25 GGUF files in the common cache (9 projectors and 16 other files, including
-duplicates and shards). It contains eleven enabled presets: ten language models
+returned by both `lms ls --json` and `GET /api/v1/models` at the initial import,
+reconciled with 25 GGUF files in the common cache (9 projectors and 16 other files,
+including duplicates and shards). Subsequent Gemma E4B tuning downloaded two
+additional verified files. It contains eleven enabled presets: ten language models
 and the existing bundled Nomic embedding model, which is outside the common
 cache. No model files are copied. It imports LM Studio's
 global custom context of 8192 and the saved per-model overrides:
@@ -134,9 +137,73 @@ its native alignment (the two imported near-64K contexts report 65536).
 
 The preset catalog was checked with the installed router: all eleven entries were
 listed as unloaded, and all referenced files exist. This does not establish
-architecture/load support or inference success. The temporary validation server
-was stopped; router mode is not enabled in the wrapper, whose direct-process
-cleanup must be extended and verified before managing router children.
+load support for every preset. Qwen3-4B and Qwen2.5-Coder-3B both generated through
+the wrapper. Native logs confirmed that a concurrent request for the other model
+queued until the first worker exited, before the next worker started.
+
+Gemma 4 E4B was also verified through `llamacpp/gemma-4-e4b-it`: arithmetic
+returned `4`, streaming returned `Paris` followed by `[DONE]`, and vision with
+the configured projector identified a generated solid-red test image as `Red`.
+It was the sole resident model. Reasoning is enabled: a 64-token vision request
+exhausted its budget before final content; a 512-token request completed normally
+using 110 completion tokens. These tests did not change the preset settings.
+
+### Gemma E4B QAT MTP tuning
+
+Applied and live-tested on 2026-12-25, using the existing main
+`gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` without changing it. Downloaded the following
+files into its existing common-cache directory from Hugging Face revision
+`8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265`; lengths and SHA-256 were verified
+before use. The original F32 projector remains untouched.
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `mtp-gemma-4-E4B-it.gguf` | 59678016 | `423074e537504b4f9ec5eafed5c639fac82c96631626efccacdd3c4039b20605` |
+| `mmproj-F16.gguf` | 990372672 | `6a255159ee4b01b304f633a57f017dd7d5a69d30fff52abb2614bf0813cef034` |
+
+The Gemma preset uses:
+
+- Context 131072; one slot; `fit = off`; main and draft GPU layers `all`.
+- The dedicated smart-Q4_0 E4B QAT head with `spec-type = draft-mtp`,
+  `spec-draft-n-max = 2` and `spec-draft-device = CUDA0`.
+- `flash-attn = off`, as required by the E4B MTP card. K cache `q8_0`, V cache
+  `f16`: b13688 rejects quantized V with Flash Attention disabled. K-cache
+  quantization is a separate accuracy trade-off, not QAT weight quantization.
+  FA-on drafting has not been tested on this exact build; FA-off is the verified
+  configuration, following the publisher's CUDA-kernel crash warning.
+- F16 projector; logical batch 512, physical batch 64, draft physical batch 64.
+- Publisher sampling defaults: temperature 1.0, top-p 0.95, top-k 64.
+  Thinking behavior is unchanged.
+- Native diagnostic log: `C:\Software\llama.cpp\logs\gemma-4-e4b-it.log`.
+
+Verification:
+
+- Identical 384-token greedy generation, three runs per depth: median decode
+  **155.68 tok/s at depth 2**, versus **152.13 at depth 4**. Depth 2 accepted
+  193 of 377 drafted tokens; depth 4 accepted 215 of 664. This is a short-prompt
+  benchmark, not a guarantee for other workloads or default stochastic sampling.
+- A real **130940-token prompt** completed with the correct answer `4`;
+  native and router metadata confirmed context 131072, without fitting or
+  layer-placement adjustments. Synthetic repeated filler tested capacity,
+  not long-context reasoning quality.
+- F16-projector vision returned `Red`, with 66 of 86 draft tokens accepted.
+  Streaming returned `Paris` and `[DONE]`. Only Gemma was resident.
+- Observed total GPU memory after these tests: **7501 MiB used, 524 MiB free**,
+  including the desktop. Native logs showed 43/43 target layers and 5/5 draft
+  layers offloaded, and approximately 1606 MiB of target GPU KV buffers.
+  Some embedding/model buffers remain CPU-mapped as part of the architecture's
+  normal placement; this is not a claim that every tensor resides in VRAM.
+
+The 128K configuration fits the tested workload, but headroom is modest on this
+shared 8 GiB GPU. Large images and other GPU applications can exhaust it; errors
+must be surfaced rather than silently changing context or offload. The wrapper's
+one-target limit and 600-second idle cleanup remain unchanged. The MTP head
+belongs to that target's worker, not a second independently served model.
+
+Sources: [E4B QAT model card](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF),
+[E4B MTP guidance](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF/blob/main/MTP/README.md),
+[QAT settings](https://unsloth.ai/docs/models/gemma-4/qat),
+and [b13688 KV constraints](https://github.com/ggml-org/llama.cpp/blob/b13688/src/llama-context.cpp).
 
 ### 1. Freeze and verify packages
 
@@ -196,16 +263,27 @@ existing default routing.
 
 Use existing wrapper start, stop, restart, in-flight protection, idle shutdown
 and exclusive admission. Do not add an independent supervisor.
-Seed the live catalog only while the engine is already running: a single-model
-server loads its model on startup, so discovery-only cold starts would violate
-the intended no-model-loading enumeration boundary.
+The configured router uses `--models-max 1` and presets with
+`load-on-startup = false`. It enumerates presets without loading models.
+Single-model servers instead load on startup and must only be seeded while
+already running.
 Persisted stale catalogs retain their provenance; they do not prove a backend
 is healthy or turn a failed inference request into success.
 
-Initially use a single-model process. Router mode spawns children and needs
-verified process-tree ownership and cleanup before it can be managed safely
-by the existing command driver, which stops only its direct process.
-Update the example configuration with actual verified paths only after install.
+Windows command backends now run in a kill-on-close Job owned by a small stdlib
+supervisor. Stop, restart and wrapper exit terminate the owned descendants.
+No independent engine service or development environment is required.
+
+Use `http://127.0.0.1:8090/v1` and namespaced model IDs such as
+`llamacpp/qwen3-4b-instruct-2507`. Port 8082 is the engine's loopback endpoint,
+not the consumer endpoint: requests must pass through the wrapper for its
+activity accounting. Production `idle_timeout_s = 600` stops the router and
+model after ten minutes without demand, provided no request is in flight.
+The next request starts the engine again. Live testing used a temporary
+ten-second timeout, verified the explicit `idle_stop` event, both native
+processes exiting, port release and GPU memory release; production remains 600.
+The wrapper is currently a long-lived console process, not an installed Windows
+service or an automatically configured boot task. No reboot persistence is claimed.
 
 ### 6. Acceptance and persistence
 

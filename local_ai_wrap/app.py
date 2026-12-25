@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import discovery, lmstudio
+from . import command, discovery, lmstudio
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate",
               "proxy-authorization", "te", "trailer", "transfer-encoding",
@@ -519,13 +519,18 @@ def ensure_started(b: Backend) -> None:
                     b.started_by_us = True
         else:
             if b.process is None or b.process.poll() is not None:
-                b.process = subprocess.Popen(b.command)
+                if not b.command:
+                    raise RuntimeError(f"backend {b.name}: no command configured")
+                b.process = command.start(b.command)
                 b.started_by_us = True
         deadline = time.time() + b.start_timeout_s
         while time.time() < deadline:
             if backend_healthy(b):
                 b.last_activity = time.time(); b.last_error = None
                 return
+            if b.process is not None and b.process.poll() is not None:
+                b.last_error = f"command exited with code {b.process.returncode} before readiness"
+                raise RuntimeError(f"backend {b.name}: {b.last_error}")
             time.sleep(0.5)
         b.last_error = f"health {b.health_path} not ok within {b.start_timeout_s}s"
         raise RuntimeError(f"backend {b.name}: {b.last_error}")

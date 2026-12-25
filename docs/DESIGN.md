@@ -5,7 +5,8 @@ in [DISCOVERY_PROXY.md](DISCOVERY_PROXY.md); LM Studio's owned-versus-observed
 boundary is in [LMSTUDIO.md](LMSTUDIO.md).
 The standalone engine deployment policy and verification gates are in
 [LLAMACPP.md](LLAMACPP.md). Its binaries and app-local CUDA runtime are installed;
-settings import is partial, and inference and wrapper integration remain unverified.
+settings import is partial. Managed inference is verified, including Gemma E4B
+QAT MTP at 128K context, streaming and vision.
 
 Thin front-end/passthrough in front of local inference services
 (PolyStrata, Strata, llama.cpp, ...). One always-on lightweight service;
@@ -30,12 +31,20 @@ heavy inference services run only while in demand.
   are outside this process's coordination.
 - **Idle stop is active.** A reaper thread stops a backend after
   `idle_timeout_s` with zero in-flight requests. Stop = Windows service
-  stop (`sc.exe stop`) or process terminate for command backends.
+  stop (`sc.exe stop`) or process termination for command backends.
+  On Windows, a stdlib supervisor owns the command and descendants in a
+  kill-on-close Job: backend stop or wrapper exit cleans up the whole tree.
   `idle_timeout_s = 0` means never auto-stop.
   An `lmstudio` backend has no process to stop: idle means `lms unload` of
   its own identifier, with `--ttl` at load as the primary and the reaper as
   the backstop. A model switch is refused while a generation is in flight;
   otherwise it unloads before loading; see [LMSTUDIO.md](LMSTUDIO.md).
+- **Standalone llama.cpp router.** `--models-max 1` limits residency to one
+  target model; requests for another model queue until the old worker exits.
+  Its MTP drafter belongs to that worker, not a second served target.
+  Presets disable startup loading. The local 600-second idle timeout stops the
+  router and its model; clients use the wrapper for activity accounting.
+  A command exiting before readiness reports its exit code immediately.
 - **Backends are config, not code.** Each `[[backends]]` entry: name,
   `base_url`, health path, and either `service_name` (Windows service,
   controlled via `sc.exe`) or `command` (argv list, spawned/terminated).

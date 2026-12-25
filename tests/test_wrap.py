@@ -1,11 +1,15 @@
 import http.client
 import json
+import os
 import socket
+import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -286,6 +290,20 @@ def test_ensure_started_timeout_names_the_reason(tmp_path):
         stop_backend(b)
 
 
+def test_command_exit_is_reported_before_readiness_timeout():
+    backend = Backend(name="failed", base_url=f"http://127.0.0.1:{free_port()}",
+                      command=[sys.executable, "-c", "raise SystemExit(7)"],
+                      start_timeout_s=20)
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="failed.*exited with code 7"):
+            ensure_started(backend)
+        assert time.monotonic() - started < 10
+        assert backend.last_error and "code 7" in backend.last_error
+    finally:
+        stop_backend(backend)
+
+
 def test_backend_state_reports_command_backend(tmp_path):
     port = free_port()
     b = Backend(name="stub", base_url=f"http://127.0.0.1:{port}",
@@ -324,3 +342,52 @@ def test_reaper_stops_idle_backend_and_logs(tmp_path):
     events = [json.loads(line) for line in log.read_text().splitlines()]
     assert any(e.get("event") == "idle_stop" and e.get("backend") == "stub"
                for e in events), events
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows command process ownership")
+@pytest.mark.parametrize("owner_exit", [False, True])
+def test_command_descendants_stop_with_backend_or_owner(tmp_path, owner_exit):
+    port = free_port()
+    pids = tmp_path / "pids.json"
+    child_command = [sys.executable, "-c", _stub_script(port), str(port)]
+    command = [
+        sys.executable, "-c",
+        "import json, os, subprocess, time\n"
+        "from pathlib import Path\n"
+        f"child = subprocess.Popen({child_command!r})\n"
+        f"Path({str(pids)!r}).write_text(json.dumps([os.getpid(), child.pid]))\n"
+        "time.sleep(60)\n",
+    ]
+    backend = Backend(name="tree", base_url=f"http://127.0.0.1:{port}",
+                      command=command, start_timeout_s=20)
+    owner = None
+    try:
+        if owner_exit:
+            owner = subprocess.Popen([
+                sys.executable, "-c",
+                "from local_ai_wrap.app import Backend, ensure_started\n"
+                f"b = Backend(name='tree', base_url={backend.base_url!r}, "
+                f"command={command!r}, start_timeout_s=20)\n"
+                "ensure_started(b)\n",
+            ])
+            assert owner.wait(timeout=25) == 0
+            assert pids.exists(), "the descendant was never started"
+        else:
+            ensure_started(backend)
+            assert backend_healthy(backend)
+            stop_backend(backend)
+        deadline = time.monotonic() + 10
+        while backend_healthy(backend) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not backend_healthy(backend), "the descendant survived its owner"
+    finally:
+        stop_backend(backend)
+        if owner is not None and owner.poll() is None:
+            owner.terminate()
+            owner.wait(timeout=10)
+        if pids.exists():
+            for pid in json.loads(pids.read_text()):
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command",
+                     f"Stop-Process -Id {pid} -ErrorAction SilentlyContinue"],
+                    capture_output=True, timeout=10)

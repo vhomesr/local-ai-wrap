@@ -8,14 +8,16 @@ development box; `lms.exe` CLI commit `8099d2a`.
 
 ## Separate llama.cpp deployment
 
-[LLAMACPP.md](LLAMACPP.md) records the installed standalone binaries and the
-pending wrapper integration. `C:\Software\llama.cpp\models.ini` references
+[LLAMACPP.md](LLAMACPP.md) records the installed standalone binaries and verified
+wrapper integration. `C:\Software\llama.cpp\models.ini` references
 the existing GGUF cache rooted at `C:\Software\LMStudio`, including nested
 `models` directories, without copying, moving or modifying model files.
 Settings import is partial: only three models have imported saved runtime
 overrides; enumerated model metadata is not a complete runtime configuration.
-It will not replace LM Studio's supervisor, engine packs or settings.
-The wrapper will manage the standalone process through its existing command
+Gemma E4B now has separate, explicitly tuned 128K QAT MTP settings and newly
+downloaded F16/MTP companions; these are not imported LM Studio settings.
+This does not replace LM Studio's supervisor, engine packs or settings.
+The wrapper manages the standalone process tree through its command
 backend lifecycle and admission checks; explicit llama.cpp requests must fail
 on that backend's errors, not be redirected to LM Studio.
 
@@ -55,8 +57,9 @@ ensure_down()  drain then stop, idempotent
 state()        re-read cheaply, authoritative
 ```
 
-`ServiceDriver` (`sc.exe`) and `CommandDriver` (`Popen`/`terminate`) are
-unchanged. `LmStudioDriver` shells out to `lms.exe`; `LmsClient` stays read-only
+The service lifecycle still uses `sc.exe`. Windows command backends now use a
+stdlib kill-on-close Job supervisor to own and terminate descendants, including
+llama.cpp router workers. `LmStudioDriver` shells out to `lms.exe`; `LmsClient` stays read-only
 and is *injected* into it, so observation cannot mutate anything even from
 inside the driver. Everything above the driver -- in-flight accounting, the
 reaper, metrics tails, `/b/<name>/` routing, `default = true`, `check-config` --
